@@ -1,0 +1,307 @@
+package daemon
+
+import (
+	"context"
+	"io"
+	"log"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"gopkg.in/yaml.v3"
+
+	"remote-control-daemon/internal/config"
+	"remote-control-daemon/internal/job"
+)
+
+func newTestDaemonConfig(t *testing.T) *config.Config {
+	t.Helper()
+	base := t.TempDir()
+	cfg := &config.Config{
+		BaseDir:             base,
+		MessagingDir:        filepath.Join(base, "messaging"),
+		InboxDir:            filepath.Join(base, "messaging", "inbox"),
+		ProcessingDir:       filepath.Join(base, "messaging", "processing"),
+		CompletedDir:        filepath.Join(base, "messaging", "completed"),
+		ArchiveDir:          filepath.Join(base, "messaging", "archive"),
+		ScriptType:          "bat",
+		PollInterval:        50 * time.Millisecond,
+		LogRotationInterval: 60 * time.Second,
+		LogFlushInterval:    50 * time.Millisecond,
+		MaxConcurrentJobs:   5,
+		DefaultJobTimeout:   0,
+		ShutdownGracePeriod: 5 * time.Second,
+	}
+	if runtime.GOOS != "windows" {
+		cfg.ScriptType = "sh"
+	}
+	if err := cfg.EnsureDirs(); err != nil {
+		t.Fatalf("EnsureDirs: %v", err)
+	}
+	return cfg
+}
+
+func TestDaemonConcurrentSlowAndFastJobs(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows-specific concurrent bat test")
+	}
+
+	cfg := newTestDaemonConfig(t)
+	d := New(cfg, log.New(io.Discard, "", 0))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- d.Run(ctx)
+	}()
+	defer func() {
+		cancel()
+		if err := <-errCh; err != nil {
+			t.Errorf("daemon Run returned error: %v", err)
+		}
+	}()
+
+	slowYAML := "shell: bat\ncommand: |\n  echo slow start\n  powershell -NoProfile -Command \"Start-Sleep -Milliseconds 1500\"\n  echo slow done\n"
+	fastYAML := "shell: bat\ncommand: |\n  echo fast done\n"
+
+	if err := os.WriteFile(filepath.Join(cfg.InboxDir, "a_slow.yaml"), []byte(slowYAML), 0o600); err != nil {
+		t.Fatalf("write slow yaml: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(cfg.InboxDir, "b_fast.yaml"), []byte(fastYAML), 0o600); err != nil {
+		t.Fatalf("write fast yaml: %v", err)
+	}
+
+	// Wait for fast job to appear in completed/ while slow job is still running in processing/.
+	deadline := time.Now().Add(10 * time.Second)
+	sawFastDoneWhileSlowActive := false
+	for time.Now().Before(deadline) {
+		completed := readCompletedMetas(t, cfg.CompletedDir)
+		procEntries, _ := os.ReadDir(cfg.ProcessingDir)
+		if len(completed) == 1 && completed[0].InputFileName == "b_fast.yaml" && len(procEntries) > 0 {
+			sawFastDoneWhileSlowActive = true
+			break
+		}
+		if len(completed) == 2 {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+
+	// Wait for both jobs to complete.
+	var completed []job.ProcessingYAML
+	deadline = time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		completed = readCompletedMetas(t, cfg.CompletedDir)
+		if len(completed) == 2 {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	if len(completed) != 2 {
+		t.Fatalf("expected 2 completed jobs, got %d", len(completed))
+	}
+	if !sawFastDoneWhileSlowActive {
+		t.Fatalf("expected fast job b_fast.yaml to finish while slow job a_slow.yaml was still in processing/")
+	}
+
+	for _, meta := range completed {
+		if meta.Status != "succeeded" {
+			t.Fatalf("job %s (%s) status = %q, want succeeded (err=%q)", meta.JobID, meta.InputFileName, meta.Status, meta.Error)
+		}
+	}
+
+	// Ensure inbox and processing are empty and archive has 2 files.
+	if inboxEntries, _ := os.ReadDir(cfg.InboxDir); len(inboxEntries) != 0 {
+		t.Fatalf("expected inbox empty, got %d", len(inboxEntries))
+	}
+	if procEntries, _ := os.ReadDir(cfg.ProcessingDir); len(procEntries) != 0 {
+		t.Fatalf("expected processing empty, got %d", len(procEntries))
+	}
+	if archEntries, _ := os.ReadDir(cfg.ArchiveDir); len(archEntries) != 2 {
+		t.Fatalf("expected 2 archived files, got %d", len(archEntries))
+	}
+}
+
+func TestDaemonMalformedYAMLInInbox(t *testing.T) {
+	cfg := newTestDaemonConfig(t)
+	d := New(cfg, log.New(io.Discard, "", 0))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- d.Run(ctx)
+	}()
+	defer func() {
+		cancel()
+		if err := <-errCh; err != nil {
+			t.Errorf("daemon Run returned error: %v", err)
+		}
+	}()
+
+	if err := os.WriteFile(filepath.Join(cfg.InboxDir, "broken.yaml"), []byte(":::not valid yaml[[["), 0o600); err != nil {
+		t.Fatalf("write malformed yaml: %v", err)
+	}
+
+	var completed []job.ProcessingYAML
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		completed = readCompletedMetas(t, cfg.CompletedDir)
+		if len(completed) == 1 {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+
+	if len(completed) != 1 {
+		t.Fatalf("expected 1 failed record in completed/, got %d", len(completed))
+	}
+	if completed[0].Status != "failed" {
+		t.Fatalf("status = %q, want failed", completed[0].Status)
+	}
+	if completed[0].InputFileName != "broken.yaml" {
+		t.Fatalf("input file name = %q, want broken.yaml", completed[0].InputFileName)
+	}
+
+	logBytes, err := os.ReadFile(filepath.Join(cfg.CompletedDir, completed[0].ConsolidatedLog))
+	if err != nil {
+		t.Fatalf("read failure log: %v", err)
+	}
+	if !strings.Contains(string(logBytes), "Input validation failed") {
+		t.Fatalf("expected validation failure message in log:\n%s", string(logBytes))
+	}
+
+	if inboxEntries, _ := os.ReadDir(cfg.InboxDir); len(inboxEntries) != 0 {
+		t.Fatalf("expected inbox empty, got %d", len(inboxEntries))
+	}
+	if archEntries, _ := os.ReadDir(cfg.ArchiveDir); len(archEntries) != 1 {
+		t.Fatalf("expected 1 archived file, got %d", len(archEntries))
+	}
+}
+
+func TestDaemonInboxSettleDelay(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows-specific settle delay test")
+	}
+
+	cfg := newTestDaemonConfig(t)
+	cfg.PollInterval = 40 * time.Millisecond
+	cfg.InboxSettleDelay = 250 * time.Millisecond
+	d := New(cfg, log.New(io.Discard, "", 0))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- d.Run(ctx)
+	}()
+	defer func() {
+		cancel()
+		if err := <-errCh; err != nil {
+			t.Errorf("daemon Run returned error: %v", err)
+		}
+	}()
+
+	inboxFile := filepath.Join(cfg.InboxDir, "settled.yaml")
+	if err := os.WriteFile(inboxFile, []byte("shell: bat\ncommand: echo settled ok\n"), 0o600); err != nil {
+		t.Fatalf("write inbox file: %v", err)
+	}
+
+	// Must still be in inbox immediately after creation (before settle delay).
+	time.Sleep(100 * time.Millisecond)
+	if _, err := os.Stat(inboxFile); err != nil {
+		t.Fatalf("expected file to remain in inbox during settle delay, got %v", err)
+	}
+
+	// Should be claimed and completed after settle delay passes.
+	var completed []job.ProcessingYAML
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		completed = readCompletedMetas(t, cfg.CompletedDir)
+		if len(completed) == 1 {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if len(completed) != 1 || completed[0].Status != "succeeded" {
+		t.Fatalf("expected 1 succeeded job after settle delay, got %+v", completed)
+	}
+}
+
+func TestDaemonSubmitRemoteJob(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows-specific remote submit test")
+	}
+
+	cfg := newTestDaemonConfig(t)
+	d := New(cfg, log.New(io.Discard, "", 0))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- d.Run(ctx)
+	}()
+	defer func() {
+		cancel()
+		if err := <-errCh; err != nil {
+			t.Errorf("daemon Run returned error: %v", err)
+		}
+	}()
+
+	// Allow Run() to initialize jobsCtx.
+	time.Sleep(50 * time.Millisecond)
+
+	var assignedID string
+	claimed, err := d.SubmitRemoteJob("remote_task.yaml", func(jobID string) ([]byte, error) {
+		assignedID = jobID
+		return []byte("shell: bat\ncommand: echo remote ok\n"), nil
+	})
+	if err != nil || !claimed {
+		t.Fatalf("SubmitRemoteJob = (%v, %v), want (true, nil)", claimed, err)
+	}
+
+	var completed []job.ProcessingYAML
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		completed = readCompletedMetas(t, cfg.CompletedDir)
+		if len(completed) == 1 {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if len(completed) != 1 {
+		t.Fatalf("expected 1 completed remote job, got %d", len(completed))
+	}
+	if completed[0].JobID != assignedID || completed[0].Status != "succeeded" {
+		t.Fatalf("unexpected completed remote job: %+v", completed[0])
+	}
+	if _, err := os.Stat(filepath.Join(cfg.ArchiveDir, assignedID+"_remote_task.yaml")); err != nil {
+		t.Fatalf("expected archived remote yaml: %v", err)
+	}
+}
+
+func readCompletedMetas(t *testing.T, completedDir string) []job.ProcessingYAML {
+	t.Helper()
+	entries, err := os.ReadDir(completedDir)
+	if err != nil {
+		t.Fatalf("ReadDir %s: %v", completedDir, err)
+	}
+	var out []job.ProcessingYAML
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), "_input.yaml") {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(completedDir, e.Name()))
+		if err != nil {
+			continue
+		}
+		var m job.ProcessingYAML
+		if err := yaml.Unmarshal(raw, &m); err != nil {
+			continue
+		}
+		out = append(out, m)
+	}
+	return out
+}

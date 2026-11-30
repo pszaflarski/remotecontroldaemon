@@ -1,0 +1,25 @@
+# Binaries
+*.exe
+*.exe~
+/rcdaemon
+/rcdaemon-linux
+
+# Logs & local environment
+*.log
+.env
+gdrive_credentials.json
+client_secret_*.json
+gdrive_token.json
+rclone.conf
+
+# Runtime job directories (keep directory structure via .gitkeep if desired)
+messaging/*.yaml
+messaging/*.yml
+messaging/inbox/*
+messaging/processing/*
+messaging/completed/*
+messaging/archive/*
+!messaging/inbox/.gitkeep
+!messaging/processing/.gitkeep
+!messaging/completed/.gitkeep
+!messaging/archive/.gitkeep

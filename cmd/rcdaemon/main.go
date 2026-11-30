@@ -1,0 +1,238 @@
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sync"
+
+	"github.com/kardianos/service"
+
+	"remote-control-daemon/internal/config"
+	"remote-control-daemon/internal/daemon"
+	"remote-control-daemon/internal/gdrive"
+	"remote-control-daemon/internal/rclone"
+)
+
+const (
+	serviceName        = "RemoteControlDaemon"
+	serviceDisplayName = "Remote Control Daemon"
+	serviceDescription = "Privileged cross-platform YAML command inbox daemon"
+)
+
+type program struct {
+	cfg    *config.Config
+	logger *log.Logger
+
+	mu     sync.Mutex
+	cancel context.CancelFunc
+	doneCh chan struct{}
+}
+
+func (p *program) Start(s service.Service) error {
+	ctx, cancel := context.WithCancel(context.Background())
+	doneCh := make(chan struct{})
+
+	d := daemon.New(p.cfg, p.logger)
+	if p.cfg.RcloneEnabled {
+		syncer, err := rclone.NewSyncer(ctx, p.cfg, p.logger)
+		if err != nil {
+			cancel()
+			return fmt.Errorf("initialize rclone sync: %w", err)
+		}
+		d.SetRemoteSync(syncer)
+		d.SetRemotePoller(syncer)
+	} else if p.cfg.GDriveEnabled {
+		syncer, err := gdrive.NewSyncer(ctx, p.cfg, p.logger)
+		if err != nil {
+			cancel()
+			return fmt.Errorf("initialize Google Drive sync: %w", err)
+		}
+		d.SetRemoteSync(syncer)
+		d.SetRemotePoller(syncer)
+	}
+
+	p.mu.Lock()
+	p.cancel = cancel
+	p.doneCh = doneCh
+	p.mu.Unlock()
+
+	go func() {
+		defer close(doneCh)
+		if err := d.Run(ctx); err != nil {
+			p.logger.Printf("daemon exited with error: %v", err)
+		}
+	}()
+	return nil
+}
+
+func (p *program) Stop(s service.Service) error {
+	p.mu.Lock()
+	cancel := p.cancel
+	doneCh := p.doneCh
+	p.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if doneCh != nil {
+		<-doneCh
+	}
+	return nil
+}
+
+func main() {
+	envFlag := flag.String("env", "", "Path to .env configuration file")
+	flag.Usage = func() {
+		fmt.Fprintf(os.Stderr, "Usage: %s [--env <path>] [run|install|uninstall|start|stop|status|init-remote|rclone-setup|gdrive-auth]\n", filepath.Base(os.Args[0]))
+		flag.PrintDefaults()
+	}
+	flag.Parse()
+
+	action := "run"
+	if flag.NArg() > 0 {
+		action = flag.Arg(0)
+	}
+
+	cfg, err := config.Load(*envFlag)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "configuration error: %v\n", err)
+		os.Exit(1)
+	}
+
+	logger, closeLog, err := setupLogger(cfg.DaemonLogFile)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "logger setup error: %v\n", err)
+		os.Exit(1)
+	}
+	defer closeLog()
+
+	var svcArgs []string
+	if *envFlag != "" {
+		absEnv, absErr := filepath.Abs(*envFlag)
+		if absErr == nil {
+			svcArgs = append(svcArgs, "--env", absEnv)
+		} else {
+			svcArgs = append(svcArgs, "--env", *envFlag)
+		}
+	} else if cfg.EnvFilePath != "" {
+		svcArgs = append(svcArgs, "--env", cfg.EnvFilePath)
+	}
+
+	svcOpts := service.KeyValue{}
+	if runtime.GOOS == "linux" {
+		svcOpts["Restart"] = "always"
+	} else if runtime.GOOS == "windows" {
+		svcOpts["StartType"] = "automatic"
+	}
+
+	svcConfig := &service.Config{
+		Name:        serviceName,
+		DisplayName: serviceDisplayName,
+		Description: serviceDescription,
+		Arguments:   svcArgs,
+		Option:      svcOpts,
+	}
+
+	prg := &program{
+		cfg:    cfg,
+		logger: logger,
+	}
+	svc, err := service.New(prg, svcConfig)
+	if err != nil {
+		logger.Fatalf("failed to initialize service wrapper: %v", err)
+	}
+
+	switch action {
+	case "init-remote":
+		ctx := context.Background()
+		if cfg.GDriveEnabled {
+			syncer, sErr := gdrive.NewSyncer(ctx, cfg, logger)
+			if sErr != nil {
+				logger.Fatalf("init-remote (gdrive) failed: %v", sErr)
+			}
+			ids := syncer.FolderIDs()
+			_ = syncer.Close()
+			fmt.Println("Google Drive messaging folders verified:")
+			fmt.Printf("  GDRIVE_FOLDER_ID=%s\n", ids.Root)
+			fmt.Printf("  COMPUTER_NAME=%s\n", cfg.ComputerName)
+			fmt.Printf("  host (%s)=%s\n", cfg.ComputerName, ids.Host)
+			fmt.Printf("  host URL=https://drive.google.com/drive/folders/%s\n", ids.Host)
+			fmt.Printf("  inbox=%s\n", ids.Inbox)
+			fmt.Printf("  processing=%s\n", ids.Processing)
+			fmt.Printf("  completed=%s\n", ids.Completed)
+			fmt.Printf("  archive=%s\n", ids.Archive)
+		} else if cfg.RcloneEnabled {
+			syncer, sErr := rclone.NewSyncer(ctx, cfg, logger)
+			if sErr != nil {
+				logger.Fatalf("init-remote (rclone) failed: %v", sErr)
+			}
+			hostRemote := syncer.HostRemote()
+			_ = syncer.Close()
+			fmt.Printf("rclone remote host folders verified under: %s\n", hostRemote)
+		} else {
+			fmt.Println("No remote sync backend enabled (set GDRIVE_ENABLED=true or RCLONE_ENABLED=true in .env).")
+		}
+		return
+	case "rclone-setup":
+		if err := rclone.SetupInteractive(context.Background(), cfg, os.Stdin, os.Stdout, os.Stderr); err != nil {
+			logger.Fatalf("rclone-setup failed: %v", err)
+		}
+		return
+	case "gdrive-auth":
+		if err := gdrive.AuthorizeInteractive(context.Background(), cfg, os.Stdout); err != nil {
+			logger.Fatalf("gdrive-auth failed: %v", err)
+		}
+		return
+	case "run":
+		if err := svc.Run(); err != nil {
+			logger.Fatalf("service run failed: %v", err)
+		}
+	case "install", "uninstall", "start", "stop":
+		if err := service.Control(svc, action); err != nil {
+			logger.Fatalf("service %s failed: %v", action, err)
+		}
+		fmt.Printf("service %s succeeded\n", action)
+	case "status":
+		st, err := svc.Status()
+		if err != nil {
+			logger.Fatalf("service status failed: %v", err)
+		}
+		switch st {
+		case service.StatusRunning:
+			fmt.Println("running")
+		case service.StatusStopped:
+			fmt.Println("stopped")
+		default:
+			fmt.Println("unknown")
+		}
+	default:
+		flag.Usage()
+		os.Exit(2)
+	}
+}
+
+func setupLogger(logFile string) (*log.Logger, func(), error) {
+	if logFile == "" {
+		return log.New(os.Stderr, "", log.LstdFlags|log.LUTC), func() {}, nil
+	}
+
+	if err := os.MkdirAll(filepath.Dir(logFile), 0o755); err != nil {
+		return nil, nil, fmt.Errorf("create log dir for %q: %w", logFile, err)
+	}
+	f, err := os.OpenFile(logFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return nil, nil, fmt.Errorf("open daemon log %q: %w", logFile, err)
+	}
+
+	var out io.Writer = f
+	if service.Interactive() {
+		out = io.MultiWriter(f, os.Stderr)
+	}
+	return log.New(out, "", log.LstdFlags|log.LUTC), func() { _ = f.Close() }, nil
+}
