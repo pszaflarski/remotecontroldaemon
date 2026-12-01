@@ -257,6 +257,12 @@ func (d *Daemon) scanInbox(pollCtx, jobsCtx context.Context) {
 			continue
 		}
 
+		originalName := filepath.Base(name)
+		inboxPath := filepath.Join(d.cfg.InboxDir, originalName)
+		if isBlankLocalFile(inboxPath) {
+			continue
+		}
+
 		if d.sem != nil {
 			select {
 			case d.sem <- struct{}{}:
@@ -267,8 +273,6 @@ func (d *Daemon) scanInbox(pollCtx, jobsCtx context.Context) {
 		}
 
 		jobID := d.idGen.Next()
-		originalName := filepath.Base(name)
-		inboxPath := filepath.Join(d.cfg.InboxDir, originalName)
 		archivedPath := filepath.Join(d.cfg.ArchiveDir, fmt.Sprintf("%s_%s", jobID, originalName))
 
 		err := job.RetryFileOp(d.cfg.FileOpMaxRetries, d.cfg.FileOpRetryBackoff, func() error {
@@ -296,13 +300,12 @@ func (d *Daemon) scanInbox(pollCtx, jobsCtx context.Context) {
 }
 
 func (d *Daemon) isFileSettled(entry os.DirEntry) bool {
+	info, err := entry.Info()
+	if err != nil || info.Size() == 0 {
+		return false
+	}
 	if d.cfg.InboxSettleDelay <= 0 {
 		return true
-	}
-
-	info, err := entry.Info()
-	if err != nil {
-		return false
 	}
 
 	name := entry.Name()
@@ -321,15 +324,15 @@ func (d *Daemon) isFileSettled(entry os.DirEntry) bool {
 		return false
 	}
 
-	elapsed := now.Sub(prev.stableSince)
-	if info.Size() == 0 {
-		zeroWait := 2 * d.cfg.InboxSettleDelay
-		if zeroWait < 5*time.Second {
-			zeroWait = 5 * time.Second
-		}
-		return elapsed >= zeroWait
+	return now.Sub(prev.stableSince) >= d.cfg.InboxSettleDelay
+}
+
+func isBlankLocalFile(path string) bool {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return true
 	}
-	return elapsed >= d.cfg.InboxSettleDelay
+	return len(strings.TrimSpace(string(data))) == 0
 }
 
 func (d *Daemon) pruneSeen(present map[string]struct{}) {

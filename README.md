@@ -6,11 +6,18 @@ A lightweight, cross-platform Go daemon that watches a YAML `inbox/` directory, 
 
 ```text
 messaging/
-  inbox/       <- Drop {name}.yaml here (write to .tmp then rename atomically)
+  inbox/       <- Drop non-blank {name}.yaml here (write to .tmp then rename atomically; blank files are ignored)
   archive/     <- Original inbox YAML moved here as {UTC}_{name}.yaml on claim
   processing/  <- Active {UTC}_input.yaml, {UTC}_input.{ps1|bat|sh}, {UTC}_output_part{n}.log
   completed/   <- Final {UTC}_input.yaml, {UTC}_input.{ext}, and consolidated {UTC}_output.log
+  artifacts/   <- Supplementary files written by jobs to $RC_ARTIFACTS_DIR ({UTC}_<filename>)
 ```
+
+### Environment Variables Injected Into Every Job
+- `RC_JOB_ID`: Job UTC ID (`YYYYMMDDTHHMMSSZ`)
+- `RC_ARTIFACTS_DIR`: Per-job staging directory; any files written here are collected into `artifacts/` (and uploaded to remote `artifacts/`) and listed under `artifacts:` in `{UTC}_input.yaml`
+- `RC_COMPUTER_NAME`: Configured `COMPUTER_NAME`
+- `RC_DAEMON_BIN` & `RC_ENV_FILE`: Full paths to the `rcdaemon` binary and `.env` (for helper commands such as `scratchpad-get`)
 
 ## Input YAML Schema
 
@@ -165,7 +172,7 @@ Built-in Google Drive sync runs directly inside the `rcdaemon` service using an 
    ```powershell
    .\rcdaemon.exe --env .\.env gdrive-auth
    ```
-   Complete the browser sign-in. This saves `gdrive_token.json` and creates/verifies the `RemoteControlMessaging/<COMPUTER_NAME>/{inbox,processing,completed,archive}` folders on Google Drive, printing `GDRIVE_FOLDER_ID=...` and the host folder URL. You can also create/verify folders anytime with `.\rcdaemon.exe --env .\.env init-remote`.
+   Complete the browser sign-in. This saves `gdrive_token.json` and creates/verifies the `RemoteControlMessaging/<COMPUTER_NAME>/{inbox,processing,completed,archive,scratchpad,artifacts}` folders on Google Drive, printing `GDRIVE_FOLDER_ID=...` and the host folder URL. You can also create/verify folders anytime with `.\rcdaemon.exe --env .\.env init-remote`, and inspect/fetch `scratchpad/` files with `scratchpad-list` / `scratchpad-get <name> <dest>`.
 3. **Enable Drive sync in `.env`:**
    ```dotenv
    GDRIVE_ENABLED=true

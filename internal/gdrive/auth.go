@@ -160,6 +160,8 @@ func AuthorizeInteractive(ctx context.Context, cfg *config.Config, out io.Writer
 	fmt.Fprintf(out, "  processing=%s\n", ids.Processing)
 	fmt.Fprintf(out, "  completed=%s\n", ids.Completed)
 	fmt.Fprintf(out, "  archive=%s\n", ids.Archive)
+	fmt.Fprintf(out, "  scratchpad=%s\n", ids.Scratchpad)
+	fmt.Fprintf(out, "  artifacts=%s\n", ids.Artifacts)
 	return nil
 }
 

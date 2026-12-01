@@ -27,6 +27,7 @@ func newTestDaemonConfig(t *testing.T) *config.Config {
 		ProcessingDir:       filepath.Join(base, "messaging", "processing"),
 		CompletedDir:        filepath.Join(base, "messaging", "completed"),
 		ArchiveDir:          filepath.Join(base, "messaging", "archive"),
+		ArtifactsDir:        filepath.Join(base, "messaging", "artifacts"),
 		ScriptType:          "bat",
 		PollInterval:        50 * time.Millisecond,
 		LogRotationInterval: 60 * time.Second,
@@ -279,6 +280,70 @@ func TestDaemonSubmitRemoteJob(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(cfg.ArchiveDir, assignedID+"_remote_task.yaml")); err != nil {
 		t.Fatalf("expected archived remote yaml: %v", err)
+	}
+}
+
+func TestDaemonSkipsBlankLocalFileUntilPopulated(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows-specific blank file skip test")
+	}
+
+	cfg := newTestDaemonConfig(t)
+	cfg.PollInterval = 40 * time.Millisecond
+	d := New(cfg, log.New(io.Discard, "", 0))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- d.Run(ctx)
+	}()
+	defer func() {
+		cancel()
+		if err := <-errCh; err != nil {
+			t.Errorf("daemon Run returned error: %v", err)
+		}
+	}()
+
+	emptyFile := filepath.Join(cfg.InboxDir, "empty.yaml")
+	wsFile := filepath.Join(cfg.InboxDir, "whitespace.yaml")
+	if err := os.WriteFile(emptyFile, nil, 0o600); err != nil {
+		t.Fatalf("write empty file: %v", err)
+	}
+	if err := os.WriteFile(wsFile, []byte("   \r\n\t \n"), 0o600); err != nil {
+		t.Fatalf("write whitespace file: %v", err)
+	}
+
+	time.Sleep(250 * time.Millisecond)
+	if _, err := os.Stat(emptyFile); err != nil {
+		t.Fatalf("expected empty.yaml left untouched in inbox: %v", err)
+	}
+	if _, err := os.Stat(wsFile); err != nil {
+		t.Fatalf("expected whitespace.yaml left untouched in inbox: %v", err)
+	}
+	if comp := readCompletedMetas(t, cfg.CompletedDir); len(comp) != 0 {
+		t.Fatalf("expected 0 completed jobs while files are blank, got %d", len(comp))
+	}
+
+	// Now populate whitespace.yaml and confirm it is claimed and executed.
+	if err := os.WriteFile(wsFile, []byte("shell: bat\ncommand: echo populated\n"), 0o600); err != nil {
+		t.Fatalf("populate whitespace.yaml: %v", err)
+	}
+
+	var completed []job.ProcessingYAML
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		completed = readCompletedMetas(t, cfg.CompletedDir)
+		if len(completed) == 1 {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if len(completed) != 1 || completed[0].Status != "succeeded" || completed[0].InputFileName != "whitespace.yaml" {
+		t.Fatalf("expected whitespace.yaml to succeed once populated, got %+v", completed)
+	}
+	// empty.yaml must still be untouched in inbox.
+	if _, err := os.Stat(emptyFile); err != nil {
+		t.Fatalf("expected empty.yaml still untouched in inbox: %v", err)
 	}
 }
 

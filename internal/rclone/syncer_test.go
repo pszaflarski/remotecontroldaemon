@@ -143,7 +143,7 @@ func TestSyncerEnsureFoldersAndPollAndSync(t *testing.T) {
 		t.Fatalf("HostRemote = %q, want gdrive:RemoteControlMessaging/win-workstation", s.HostRemote())
 	}
 
-	for _, sub := range []string{"inbox", "processing", "completed", "archive"} {
+	for _, sub := range []string{"inbox", "processing", "completed", "archive", "scratchpad", "artifacts"} {
 		full := remoteJoin("gdrive:RemoteControlMessaging/win-workstation", sub)
 		if !runner.dirs[full] {
 			t.Fatalf("expected directory %q to be created", full)
@@ -201,13 +201,15 @@ func TestSyncerEnsureFoldersAndPollAndSync(t *testing.T) {
 	procYAML := filepath.Join(tmp, claimedID+"_input.yaml")
 	part1 := filepath.Join(tmp, claimedID+"_output_part1.log")
 	compLog := filepath.Join(tmp, claimedID+"_output.log")
+	artFile := filepath.Join(tmp, claimedID+"_report.txt")
 	_ = os.WriteFile(procYAML, []byte("status: running\n"), 0o600)
 	_ = os.WriteFile(part1, []byte("part1\n"), 0o600)
 	_ = os.WriteFile(compLog, []byte("done\n"), 0o600)
+	_ = os.WriteFile(artFile, []byte("artifact\n"), 0o600)
 
 	s.OnProcessingFile(context.Background(), claimedID, procYAML)
 	s.OnProcessingFile(context.Background(), claimedID, part1)
-	s.OnJobCompleted(context.Background(), claimedID, []string{compLog, procYAML})
+	s.OnJobCompleted(context.Background(), claimedID, []string{compLog, procYAML}, []string{artFile})
 	if err := s.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -228,6 +230,9 @@ func TestSyncerEnsureFoldersAndPollAndSync(t *testing.T) {
 	}
 	if _, exists := runner.files[remoteJoin(s.completedRemote, claimedID+"_input.yaml")]; !exists {
 		t.Fatal("expected input yaml uploaded to remote completed/")
+	}
+	if _, exists := runner.files[remoteJoin(s.artifactsRemote, claimedID+"_report.txt")]; !exists {
+		t.Fatal("expected artifact uploaded to remote artifacts/")
 	}
 }
 
@@ -261,5 +266,45 @@ func TestSyncerPollRespectsConcurrencyBackpressure(t *testing.T) {
 	}
 	if _, ok := runner.files[remoteJoin(s.inboxRemote, "b.yaml")]; !ok {
 		t.Fatal("expected b.yaml untouched in remote inbox")
+	}
+}
+
+func TestSyncerSkipsBlankFileUntilPopulated(t *testing.T) {
+	runner := newFakeRcloneRunner()
+	cfg := newTestRcloneConfig(t)
+	s, err := NewSyncerWithRunner(context.Background(), cfg, runner, log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatalf("NewSyncerWithRunner: %v", err)
+	}
+	defer s.Close()
+
+	runner.mu.Lock()
+	runner.files[remoteJoin(s.inboxRemote, "blank.yaml")] = []byte("  \n\t ")
+	runner.mu.Unlock()
+
+	submits := 0
+	s.pollOnce(context.Background(), func(_ string, _ func(string) ([]byte, error)) (bool, error) {
+		submits++
+		return true, nil
+	})
+	if submits != 0 {
+		t.Fatalf("expected 0 submits for blank file, got %d", submits)
+	}
+
+	runner.mu.Lock()
+	_, stillThere := runner.files[remoteJoin(s.inboxRemote, "blank.yaml")]
+	runner.files[remoteJoin(s.inboxRemote, "blank.yaml")] = []byte("command: echo now ready\n")
+	runner.mu.Unlock()
+	if !stillThere {
+		t.Fatal("expected blank.yaml untouched in remote inbox")
+	}
+
+	s.pollOnce(context.Background(), func(_ string, fetchAndArchive func(string) ([]byte, error)) (bool, error) {
+		submits++
+		_, err := fetchAndArchive("20261201T101010Z")
+		return true, err
+	})
+	if submits != 1 {
+		t.Fatalf("expected 1 submit after populating blank.yaml, got %d", submits)
 	}
 }

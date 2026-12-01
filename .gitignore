@@ -19,7 +19,9 @@ messaging/inbox/*
 messaging/processing/*
 messaging/completed/*
 messaging/archive/*
+messaging/artifacts/*
 !messaging/inbox/.gitkeep
 !messaging/processing/.gitkeep
 !messaging/completed/.gitkeep
 !messaging/archive/.gitkeep
+!messaging/artifacts/.gitkeep

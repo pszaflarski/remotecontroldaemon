@@ -107,6 +107,8 @@ type Syncer struct {
 	processingRemote string
 	completedRemote  string
 	archiveRemote    string
+	scratchpadRemote string
+	artifactsRemote  string
 	mu               sync.Mutex
 	closed           bool
 	tasks            chan func()
@@ -154,6 +156,8 @@ func NewSyncerWithRunner(ctx context.Context, cfg *config.Config, runner cmdRunn
 		processingRemote: remoteJoin(hostRemote, "processing"),
 		completedRemote:  remoteJoin(hostRemote, "completed"),
 		archiveRemote:    remoteJoin(hostRemote, "archive"),
+		scratchpadRemote: remoteJoin(hostRemote, "scratchpad"),
+		artifactsRemote:  remoteJoin(hostRemote, "artifacts"),
 		tasks:            make(chan func(), 1024),
 		workerDone:       make(chan struct{}),
 	}
@@ -241,9 +245,9 @@ func (s *Syncer) HostRemote() string {
 	return s.hostRemote
 }
 
-// EnsureFolders creates inbox, processing, completed, and archive folders under RCLONE_REMOTE.
+// EnsureFolders creates inbox, processing, completed, archive, scratchpad, and artifacts folders under RCLONE_REMOTE.
 func (s *Syncer) EnsureFolders(ctx context.Context) error {
-	for _, folder := range []string{s.inboxRemote, s.processingRemote, s.completedRemote, s.archiveRemote} {
+	for _, folder := range []string{s.inboxRemote, s.processingRemote, s.completedRemote, s.archiveRemote, s.scratchpadRemote, s.artifactsRemote} {
 		if _, err := s.runner.Run(ctx, "mkdir", folder); err != nil {
 			return fmt.Errorf("ensure remote folder %q: %w", folder, err)
 		}
@@ -295,12 +299,17 @@ func (s *Syncer) pollOnce(ctx context.Context, submit daemon.RemoteSubmitFunc) {
 		}
 
 		fileName := name
+		src := remoteJoin(s.inboxRemote, fileName)
+		data, catErr := s.runner.Run(ctx, "cat", src)
+		if catErr != nil {
+			s.logger.Printf("rclone read failed for %s: %v", fileName, catErr)
+			continue
+		}
+		if len(bytes.TrimSpace(data)) == 0 {
+			continue
+		}
+
 		claimed, err := submit(fileName, func(jobID string) ([]byte, error) {
-			src := remoteJoin(s.inboxRemote, fileName)
-			data, catErr := s.runner.Run(ctx, "cat", src)
-			if catErr != nil {
-				return nil, fmt.Errorf("read remote file %q: %w", src, catErr)
-			}
 			dst := remoteJoin(s.archiveRemote, fmt.Sprintf("%s_%s", jobID, filepath.Base(fileName)))
 			if _, mvErr := s.runner.Run(ctx, "moveto", src, dst); mvErr != nil {
 				return nil, fmt.Errorf("move remote file %q -> %q: %w", src, dst, mvErr)
@@ -318,6 +327,53 @@ func (s *Syncer) pollOnce(ctx context.Context, submit daemon.RemoteSubmitFunc) {
 	}
 }
 
+// ListScratchpadFiles returns filenames present in the remote scratchpad/ folder.
+func (s *Syncer) ListScratchpadFiles(ctx context.Context) ([]string, error) {
+	out, err := s.runner.Run(ctx, "lsf", "--files-only", "--max-depth", "1", s.scratchpadRemote)
+	if err != nil {
+		return nil, err
+	}
+	names := parseLineList(out)
+	sort.Strings(names)
+	return names, nil
+}
+
+// DownloadScratchpadFile downloads name from remote scratchpad/ and writes it atomically to destPath.
+func (s *Syncer) DownloadScratchpadFile(ctx context.Context, name, destPath string) error {
+	src := remoteJoin(s.scratchpadRemote, filepath.Base(name))
+	data, err := s.runner.Run(ctx, "cat", src)
+	if err != nil {
+		return fmt.Errorf("download scratchpad file %q: %w", name, err)
+	}
+	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
+		return fmt.Errorf("create dir for %q: %w", destPath, err)
+	}
+	tmp := destPath + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, destPath); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
 // OnProcessingFile queues uploading localPath into remote processing/.
 func (s *Syncer) OnProcessingFile(_ context.Context, jobID, localPath string) {
 	s.enqueue(func() {
@@ -331,15 +387,23 @@ func (s *Syncer) OnProcessingFile(_ context.Context, jobID, localPath string) {
 	})
 }
 
-// OnJobCompleted queues uploading completedFiles into remote completed/ and
-// deleting any {jobID}_* entries from remote processing/.
-func (s *Syncer) OnJobCompleted(_ context.Context, jobID string, completedFiles []string) {
-	filesCopy := append([]string(nil), completedFiles...)
+// OnJobCompleted queues uploading artifactFiles into remote artifacts/, completedFiles
+// into remote completed/, and deleting any {jobID}_* entries from remote processing/.
+func (s *Syncer) OnJobCompleted(_ context.Context, jobID string, completedFiles, artifactFiles []string) {
+	completedCopy := append([]string(nil), completedFiles...)
+	artifactsCopy := append([]string(nil), artifactFiles...)
 	s.enqueue(func() {
 		opCtx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 
-		for _, localPath := range filesCopy {
+		for _, localPath := range artifactsCopy {
+			dst := remoteJoin(s.artifactsRemote, filepath.Base(localPath))
+			if _, err := s.runner.Run(opCtx, "copyto", localPath, dst); err != nil {
+				s.logger.Printf("rclone upload artifact file %q (job %s) failed: %v", localPath, jobID, err)
+			}
+		}
+
+		for _, localPath := range completedCopy {
 			dst := remoteJoin(s.completedRemote, filepath.Base(localPath))
 			if _, err := s.runner.Run(opCtx, "copyto", localPath, dst); err != nil {
 				s.logger.Printf("rclone upload completed file %q (job %s) failed: %v", localPath, jobID, err)

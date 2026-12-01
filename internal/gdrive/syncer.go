@@ -31,9 +31,10 @@ const (
 
 // RemoteFile represents a file or folder entry on Google Drive.
 type RemoteFile struct {
-	ID       string
-	Name     string
-	MimeType string
+	ID           string
+	Name         string
+	MimeType     string
+	ModifiedTime string
 }
 
 // FolderIDs holds the resolved Google Drive IDs for the messaging hierarchy.
@@ -44,6 +45,8 @@ type FolderIDs struct {
 	Processing string
 	Completed  string
 	Archive    string
+	Scratchpad string
+	Artifacts  string
 }
 
 // HostFolderInfo describes the Drive folder IDs in host_info.yaml.
@@ -55,6 +58,8 @@ type HostFolderInfo struct {
 	ProcessingID string `yaml:"processing_id"`
 	CompletedID  string `yaml:"completed_id"`
 	ArchiveID    string `yaml:"archive_id"`
+	ScratchpadID string `yaml:"scratchpad_id"`
+	ArtifactsID  string `yaml:"artifacts_id"`
 }
 
 // HostInfo is published to <root>/<computer_name>/host_info.yaml so remote agents
@@ -100,6 +105,9 @@ type Syncer struct {
 	tasks      chan func()
 	workerDone chan struct{}
 	closeOnce  sync.Once
+
+	blankMu   sync.Mutex
+	blankSeen map[string]string
 }
 
 // NewSyncer initializes an authenticated Syncer and resolves/creates the Drive
@@ -124,6 +132,7 @@ func NewSyncerWithAPI(ctx context.Context, cfg *config.Config, api driveAPI, log
 		pollInterval: cfg.GDrivePollInterval,
 		tasks:        make(chan func(), 1024),
 		workerDone:   make(chan struct{}),
+		blankSeen:    make(map[string]string),
 	}
 
 	if err := s.EnsureFolders(ctx); err != nil {
@@ -186,6 +195,14 @@ func (s *Syncer) EnsureFolders(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("ensure archive folder: %w", err)
 	}
+	scratchpadID, err := s.ensureSubfolder(ctx, hostID, "scratchpad")
+	if err != nil {
+		return fmt.Errorf("ensure scratchpad folder: %w", err)
+	}
+	artifactsID, err := s.ensureSubfolder(ctx, hostID, "artifacts")
+	if err != nil {
+		return fmt.Errorf("ensure artifacts folder: %w", err)
+	}
 
 	s.folders = FolderIDs{
 		Root:       rootID,
@@ -194,6 +211,8 @@ func (s *Syncer) EnsureFolders(ctx context.Context) error {
 		Processing: processingID,
 		Completed:  completedID,
 		Archive:    archiveID,
+		Scratchpad: scratchpadID,
+		Artifacts:  artifactsID,
 	}
 	if err := s.PublishHostInfo(ctx); err != nil {
 		return fmt.Errorf("publish host_info.yaml: %w", err)
@@ -234,6 +253,8 @@ func (s *Syncer) PublishHostInfo(ctx context.Context) error {
 			ProcessingID: s.folders.Processing,
 			CompletedID:  s.folders.Completed,
 			ArchiveID:    s.folders.Archive,
+			ScratchpadID: s.folders.Scratchpad,
+			ArtifactsID:  s.folders.Artifacts,
 		},
 	}
 
@@ -288,6 +309,12 @@ func (s *Syncer) pollOnce(ctx context.Context, submit daemon.RemoteSubmitFunc) {
 		return
 	}
 
+	present := make(map[string]struct{}, len(files))
+	for _, f := range files {
+		present[f.ID] = struct{}{}
+	}
+	s.pruneBlankSeen(present)
+
 	sort.Slice(files, func(i, j int) bool {
 		return files[i].Name < files[j].Name
 	})
@@ -300,22 +327,32 @@ func (s *Syncer) pollOnce(ctx context.Context, submit daemon.RemoteSubmitFunc) {
 		if !ok {
 			continue
 		}
+		if s.isBlankCached(f.ID, f.ModifiedTime) {
+			continue
+		}
 
 		file := f
+		var data []byte
+		var dlErr error
+		if isDoc {
+			data, dlErr = s.api.ExportGoogleDoc(ctx, file.ID)
+			if dlErr == nil {
+				data = normalizeExportedGoogleDoc(data)
+			}
+		} else {
+			data, dlErr = s.api.DownloadFile(ctx, file.ID)
+		}
+		if dlErr != nil {
+			s.logger.Printf("gdrive claim failed for %s (%s): %v", file.Name, file.ID, dlErr)
+			continue
+		}
+		if len(bytes.TrimSpace(data)) == 0 {
+			s.markBlank(file.ID, file.ModifiedTime)
+			continue
+		}
+		s.clearBlank(file.ID)
+
 		claimed, err := submit(submitName, func(jobID string) ([]byte, error) {
-			var data []byte
-			var dlErr error
-			if isDoc {
-				data, dlErr = s.api.ExportGoogleDoc(ctx, file.ID)
-				if dlErr == nil {
-					data = normalizeExportedGoogleDoc(data)
-				}
-			} else {
-				data, dlErr = s.api.DownloadFile(ctx, file.ID)
-			}
-			if dlErr != nil {
-				return nil, fmt.Errorf("download Drive file %q (%s): %w", file.Name, file.ID, dlErr)
-			}
 			archivedName := fmt.Sprintf("%s_%s", jobID, submitName)
 			if mvErr := s.api.MoveAndRenameFile(ctx, file.ID, s.folders.Inbox, s.folders.Archive, archivedName); mvErr != nil {
 				return nil, fmt.Errorf("move Drive file %q to archive/: %w", file.Name, mvErr)
@@ -333,6 +370,119 @@ func (s *Syncer) pollOnce(ctx context.Context, submit daemon.RemoteSubmitFunc) {
 	}
 }
 
+func (s *Syncer) isBlankCached(fileID, modifiedTime string) bool {
+	if modifiedTime == "" {
+		return false
+	}
+	s.blankMu.Lock()
+	defer s.blankMu.Unlock()
+	prev, ok := s.blankSeen[fileID]
+	return ok && prev == modifiedTime
+}
+
+func (s *Syncer) markBlank(fileID, modifiedTime string) {
+	if modifiedTime == "" {
+		return
+	}
+	s.blankMu.Lock()
+	defer s.blankMu.Unlock()
+	s.blankSeen[fileID] = modifiedTime
+}
+
+func (s *Syncer) clearBlank(fileID string) {
+	s.blankMu.Lock()
+	defer s.blankMu.Unlock()
+	delete(s.blankSeen, fileID)
+}
+
+func (s *Syncer) pruneBlankSeen(present map[string]struct{}) {
+	s.blankMu.Lock()
+	defer s.blankMu.Unlock()
+	for id := range s.blankSeen {
+		if _, ok := present[id]; !ok {
+			delete(s.blankSeen, id)
+		}
+	}
+}
+
+// ListScratchpadFiles lists non-folder files in the host's Drive scratchpad/ folder.
+func (s *Syncer) ListScratchpadFiles(ctx context.Context) ([]RemoteFile, error) {
+	files, err := s.api.ListFiles(ctx, s.folders.Scratchpad)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]RemoteFile, 0, len(files))
+	for _, f := range files {
+		if f.MimeType != driveFolderMime {
+			out = append(out, f)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Name < out[j].Name
+	})
+	return out, nil
+}
+
+// DownloadScratchpadFile downloads a file (or exports a Google Doc as text/plain)
+// from Drive scratchpad/ and writes it atomically to destPath.
+func (s *Syncer) DownloadScratchpadFile(ctx context.Context, name, destPath string) error {
+	files, err := s.ListScratchpadFiles(ctx)
+	if err != nil {
+		return err
+	}
+	var target *RemoteFile
+	for i := range files {
+		if files[i].Name == name {
+			target = &files[i]
+			break
+		}
+	}
+	if target == nil {
+		return fmt.Errorf("scratchpad file %q not found", name)
+	}
+
+	var data []byte
+	if target.MimeType == googleDocMime {
+		data, err = s.api.ExportGoogleDoc(ctx, target.ID)
+		if err == nil {
+			data = normalizeExportedGoogleDoc(data)
+		}
+	} else {
+		data, err = s.api.DownloadFile(ctx, target.ID)
+	}
+	if err != nil {
+		return fmt.Errorf("download scratchpad file %q: %w", name, err)
+	}
+
+	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
+		return fmt.Errorf("create dir for %q: %w", destPath, err)
+	}
+	tmp := destPath + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return fmt.Errorf("open temp %q: %w", tmp, err)
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, destPath); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
 // OnProcessingFile queues an upload of localPath to Drive processing/.
 func (s *Syncer) OnProcessingFile(_ context.Context, jobID, localPath string) {
 	s.enqueue(func() {
@@ -347,15 +497,22 @@ func (s *Syncer) OnProcessingFile(_ context.Context, jobID, localPath string) {
 	})
 }
 
-// OnJobCompleted queues uploading completedFiles to Drive completed/ and
-// deleting any {jobID}_* files from Drive processing/.
-func (s *Syncer) OnJobCompleted(_ context.Context, jobID string, completedFiles []string) {
-	filesCopy := append([]string(nil), completedFiles...)
+// OnJobCompleted queues uploading artifactFiles to Drive artifacts/, uploading
+// completedFiles to Drive completed/, and deleting {jobID}_* from Drive processing/.
+func (s *Syncer) OnJobCompleted(_ context.Context, jobID string, completedFiles, artifactFiles []string) {
+	completedCopy := append([]string(nil), completedFiles...)
+	artifactsCopy := append([]string(nil), artifactFiles...)
 	s.enqueue(func() {
 		opCtx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 
-		for _, localPath := range filesCopy {
+		for _, localPath := range artifactsCopy {
+			if err := s.uploadLocalFile(opCtx, s.folders.Artifacts, localPath); err != nil {
+				s.logger.Printf("gdrive upload artifact file %q (job %s) failed: %v", localPath, jobID, err)
+			}
+		}
+
+		for _, localPath := range completedCopy {
 			if err := s.uploadLocalFile(opCtx, s.folders.Completed, localPath); err != nil {
 				s.logger.Printf("gdrive upload completed file %q (job %s) failed: %v", localPath, jobID, err)
 			}
@@ -548,7 +705,7 @@ func (g *googleDriveAPI) listByQuery(ctx context.Context, q string) ([]RemoteFil
 		for {
 			call := g.srv.Files.List().
 				Q(q).
-				Fields("nextPageToken, files(id, name, mimeType)").
+				Fields("nextPageToken, files(id, name, mimeType, modifiedTime)").
 				PageSize(1000).
 				Context(ctx)
 			if pageToken != "" {
@@ -560,9 +717,10 @@ func (g *googleDriveAPI) listByQuery(ctx context.Context, q string) ([]RemoteFil
 			}
 			for _, f := range resp.Files {
 				out = append(out, RemoteFile{
-					ID:       f.Id,
-					Name:     f.Name,
-					MimeType: f.MimeType,
+					ID:           f.Id,
+					Name:         f.Name,
+					MimeType:     f.MimeType,
+					ModifiedTime: f.ModifiedTime,
 				})
 			}
 			if resp.NextPageToken == "" {

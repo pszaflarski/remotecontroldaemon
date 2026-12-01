@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -144,27 +146,35 @@ func (r *Runner) ExecuteClaimedFile(ctx context.Context, jobID, originalFileName
 	cmd, err := BuildExecCommand(context.Background(), scriptPath, scriptType, r.cfg.ShellPath)
 	if err != nil {
 		_, _ = logWriter.Finish(scriptName, -1, time.Since(started), err)
-		r.finishAndMove(&meta, procYAMLPath, scriptPath, started, -1, 1, err)
+		r.finishAndMove(&meta, procYAMLPath, scriptPath, "", started, -1, 1, err)
 		return
 	}
+
+	jobArtifactsDir := filepath.Join(r.cfg.ProcessingDir, jobID+"_artifacts")
+	if mkErr := os.MkdirAll(jobArtifactsDir, 0o700); mkErr != nil {
+		_, _ = logWriter.Finish(scriptName, -1, time.Since(started), mkErr)
+		r.finishAndMove(&meta, procYAMLPath, scriptPath, "", started, -1, 1, fmt.Errorf("create job artifacts dir: %w", mkErr))
+		return
+	}
+	cmd.Env = buildJobEnv(jobID, jobArtifactsDir, r.cfg)
 
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
 		_, _ = logWriter.Finish(scriptName, -1, time.Since(started), err)
-		r.finishAndMove(&meta, procYAMLPath, scriptPath, started, -1, 1, fmt.Errorf("stdout pipe: %w", err))
+		r.finishAndMove(&meta, procYAMLPath, scriptPath, jobArtifactsDir, started, -1, 1, fmt.Errorf("stdout pipe: %w", err))
 		return
 	}
 	stderrPipe, err := cmd.StderrPipe()
 	if err != nil {
 		_, _ = logWriter.Finish(scriptName, -1, time.Since(started), err)
-		r.finishAndMove(&meta, procYAMLPath, scriptPath, started, -1, 1, fmt.Errorf("stderr pipe: %w", err))
+		r.finishAndMove(&meta, procYAMLPath, scriptPath, jobArtifactsDir, started, -1, 1, fmt.Errorf("stderr pipe: %w", err))
 		return
 	}
 
 	if err := cmd.Start(); err != nil {
 		logWriter.WriteLine("ERR", fmt.Sprintf("failed to start process: %v", err))
 		parts, _ := logWriter.Finish(scriptName, -1, time.Since(started), err)
-		r.finishAndMove(&meta, procYAMLPath, scriptPath, started, -1, parts, fmt.Errorf("start command: %w", err))
+		r.finishAndMove(&meta, procYAMLPath, scriptPath, jobArtifactsDir, started, -1, parts, fmt.Errorf("start command: %w", err))
 		return
 	}
 
@@ -228,10 +238,10 @@ func (r *Runner) ExecuteClaimedFile(ctx context.Context, jobID, originalFileName
 		r.logger.Printf("job %s: error finalizing log writer: %v", jobID, finishErr)
 	}
 
-	r.finishAndMove(&meta, procYAMLPath, scriptPath, started, exitCode, partsCount, runErr)
+	r.finishAndMove(&meta, procYAMLPath, scriptPath, jobArtifactsDir, started, exitCode, partsCount, runErr)
 }
 
-func (r *Runner) finishAndMove(meta *ProcessingYAML, procYAMLPath, scriptPath string, started time.Time, exitCode, partsCount int, runErr error) {
+func (r *Runner) finishAndMove(meta *ProcessingYAML, procYAMLPath, scriptPath, jobArtifactsDir string, started time.Time, exitCode, partsCount int, runErr error) {
 	finished := time.Now().UTC()
 	duration := finished.Sub(started)
 	consolidatedName := fmt.Sprintf("%s_output.log", meta.JobID)
@@ -241,6 +251,8 @@ func (r *Runner) finishAndMove(meta *ProcessingYAML, procYAMLPath, scriptPath st
 	if err != nil {
 		r.logger.Printf("job %s: failed consolidating logs: %v", meta.JobID, err)
 	}
+
+	artifactNames, artifactPaths := r.collectArtifacts(meta.JobID, jobArtifactsDir)
 
 	if exitCode == 0 && runErr == nil {
 		meta.Status = "succeeded"
@@ -252,6 +264,7 @@ func (r *Runner) finishAndMove(meta *ProcessingYAML, procYAMLPath, scriptPath st
 	meta.FinishedUTC = finished.Format(time.RFC3339)
 	meta.Duration = duration.Round(time.Millisecond).String()
 	meta.LogPartsCount = partsCount
+	meta.Artifacts = artifactNames
 	if err == nil {
 		meta.ConsolidatedLog = consolidatedName
 	}
@@ -293,7 +306,7 @@ func (r *Runner) finishAndMove(meta *ProcessingYAML, procYAMLPath, scriptPath st
 		}
 	}
 
-	r.remoteSync.OnJobCompleted(context.Background(), meta.JobID, completedFiles)
+	r.remoteSync.OnJobCompleted(context.Background(), meta.JobID, completedFiles, artifactPaths)
 }
 
 func (r *Runner) finalizeFailedBeforeRun(meta *ProcessingYAML, procYAMLPath, scriptPath string, started time.Time, failErr error) {
@@ -339,7 +352,7 @@ func (r *Runner) finalizeFailedBeforeRun(meta *ProcessingYAML, procYAMLPath, scr
 			}
 		}
 	}
-	r.remoteSync.OnJobCompleted(context.Background(), meta.JobID, completedFiles)
+	r.remoteSync.OnJobCompleted(context.Background(), meta.JobID, completedFiles, nil)
 }
 
 func (r *Runner) recordPreExecFailure(jobID, originalFileName, archivedName string, started time.Time, shellHint string, failErr error) {
@@ -393,7 +406,7 @@ func (r *Runner) recordPreExecFailure(jobID, originalFileName, archivedName stri
 	} else {
 		completedFiles = append(completedFiles, yamlPath)
 	}
-	r.remoteSync.OnJobCompleted(context.Background(), jobID, completedFiles)
+	r.remoteSync.OnJobCompleted(context.Background(), jobID, completedFiles, nil)
 }
 
 // RecoverOrphanedJobs inspects processing/ on daemon startup and finalizes any
@@ -468,10 +481,14 @@ func (r *Runner) RecoverOrphanedJobs() error {
 			meta.LogPartsCount = len(partPaths)
 		}
 
+		jobArtifactsDir := filepath.Join(r.cfg.ProcessingDir, jobID+"_artifacts")
+		artifactNames, artifactPaths := r.collectArtifacts(jobID, jobArtifactsDir)
+
 		ec := -1
 		meta.Status = "failed"
 		meta.ExitCode = &ec
 		meta.FinishedUTC = finished.Format(time.RFC3339)
+		meta.Artifacts = artifactNames
 		meta.Error = "interrupted by daemon restart"
 
 		var completedFiles []string
@@ -497,7 +514,7 @@ func (r *Runner) RecoverOrphanedJobs() error {
 				_ = RemoveFileWithRetry(p, r.cfg.FileOpMaxRetries, r.cfg.FileOpRetryBackoff)
 			}
 		}
-		r.remoteSync.OnJobCompleted(context.Background(), jobID, completedFiles)
+		r.remoteSync.OnJobCompleted(context.Background(), jobID, completedFiles, artifactPaths)
 		r.logger.Printf("recovery: finalized orphaned job %s as failed", jobID)
 	}
 	return nil
@@ -554,4 +571,85 @@ func writeStringAtomic(path, content string) error {
 		return err
 	}
 	return nil
+}
+
+func buildJobEnv(jobID, jobArtifactsDir string, cfg *config.Config) []string {
+	env := os.Environ()
+	env = append(env,
+		"RC_JOB_ID="+jobID,
+		"RC_ARTIFACTS_DIR="+jobArtifactsDir,
+	)
+	if cfg.ComputerName != "" {
+		env = append(env, "RC_COMPUTER_NAME="+cfg.ComputerName)
+	}
+	if exePath, err := os.Executable(); err == nil && exePath != "" {
+		env = append(env, "RC_DAEMON_BIN="+exePath)
+	}
+	if cfg.EnvFilePath != "" {
+		env = append(env, "RC_ENV_FILE="+cfg.EnvFilePath)
+	}
+	return env
+}
+
+func (r *Runner) collectArtifacts(jobID, jobArtifactsDir string) ([]string, []string) {
+	if jobArtifactsDir == "" {
+		return nil, nil
+	}
+	info, err := os.Stat(jobArtifactsDir)
+	if err != nil || !info.IsDir() {
+		return nil, nil
+	}
+	defer func() {
+		_ = os.RemoveAll(jobArtifactsDir)
+	}()
+
+	if r.cfg.ArtifactsDir != "" {
+		if mkErr := os.MkdirAll(r.cfg.ArtifactsDir, 0o755); mkErr != nil {
+			r.logger.Printf("job %s: failed creating artifacts dir %q: %v", jobID, r.cfg.ArtifactsDir, mkErr)
+			return nil, nil
+		}
+	}
+
+	type movedArtifact struct {
+		name string
+		path string
+	}
+	var moved []movedArtifact
+
+	walkErr := filepath.WalkDir(jobArtifactsDir, func(path string, d fs.DirEntry, wErr error) error {
+		if wErr != nil {
+			return wErr
+		}
+		if d.IsDir() {
+			return nil
+		}
+		rel, relErr := filepath.Rel(jobArtifactsDir, path)
+		if relErr != nil {
+			rel = filepath.Base(path)
+		}
+		flat := strings.ReplaceAll(filepath.ToSlash(rel), "/", "_")
+		destName := fmt.Sprintf("%s_%s", jobID, flat)
+		destPath := filepath.Join(r.cfg.ArtifactsDir, destName)
+		if mErr := MoveFileWithRetry(path, destPath, r.cfg.FileOpMaxRetries, r.cfg.FileOpRetryBackoff); mErr != nil {
+			r.logger.Printf("job %s: failed moving artifact %q -> %q: %v", jobID, path, destPath, mErr)
+			return nil
+		}
+		moved = append(moved, movedArtifact{name: destName, path: destPath})
+		return nil
+	})
+	if walkErr != nil {
+		r.logger.Printf("job %s: failed walking artifacts dir %q: %v", jobID, jobArtifactsDir, walkErr)
+	}
+
+	sort.Slice(moved, func(i, j int) bool {
+		return moved[i].name < moved[j].name
+	})
+
+	names := make([]string, 0, len(moved))
+	paths := make([]string, 0, len(moved))
+	for _, m := range moved {
+		names = append(names, m.name)
+		paths = append(paths, m.path)
+	}
+	return names, paths
 }

@@ -20,11 +20,12 @@ import (
 )
 
 type memNode struct {
-	id       string
-	name     string
-	parentID string
-	mimeType string
-	data     []byte
+	id           string
+	name         string
+	parentID     string
+	mimeType     string
+	modifiedTime string
+	data         []byte
 }
 
 type fakeDriveAPI struct {
@@ -32,6 +33,7 @@ type fakeDriveAPI struct {
 	nextID         int
 	nodes          map[string]*memNode
 	transientFails int
+	exportCalls    int
 }
 
 func newFakeDriveAPI() *fakeDriveAPI {
@@ -90,7 +92,12 @@ func (f *fakeDriveAPI) ListFiles(_ context.Context, folderID string) ([]RemoteFi
 	var out []RemoteFile
 	for _, n := range f.nodes {
 		if n.parentID == folderID {
-			out = append(out, RemoteFile{ID: n.id, Name: n.name, MimeType: n.mimeType})
+			out = append(out, RemoteFile{
+				ID:           n.id,
+				Name:         n.name,
+				MimeType:     n.mimeType,
+				ModifiedTime: n.modifiedTime,
+			})
 		}
 	}
 	return out, nil
@@ -114,6 +121,7 @@ func (f *fakeDriveAPI) DownloadFile(_ context.Context, fileID string) ([]byte, e
 func (f *fakeDriveAPI) ExportGoogleDoc(_ context.Context, fileID string) ([]byte, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.exportCalls++
 	n, ok := f.nodes[fileID]
 	if !ok {
 		return nil, errors.New("file not found")
@@ -231,8 +239,11 @@ func TestSyncerEnsureFoldersCreateAndReuse(t *testing.T) {
 	if err := yaml.Unmarshal(rawInfo, &info); err != nil {
 		t.Fatalf("unmarshal host_info.yaml: %v", err)
 	}
-	if info.ComputerName != "win-workstation" || info.Folders.InboxID != ids1.Inbox || info.Folders.CompletedID != ids1.Completed {
+	if info.ComputerName != "win-workstation" || info.Folders.InboxID != ids1.Inbox || info.Folders.CompletedID != ids1.Completed || info.Folders.ScratchpadID != ids1.Scratchpad || info.Folders.ArtifactsID != ids1.Artifacts {
 		t.Fatalf("unexpected host_info.yaml contents: %+v", info)
+	}
+	if ids1.Scratchpad == "" || ids1.Artifacts == "" {
+		t.Fatalf("expected non-empty Scratchpad and Artifacts IDs: %+v", ids1)
 	}
 	if info.DefaultShell == "" || len(info.SupportedShells) == 0 {
 		t.Fatalf("expected default/supported shells in host_info.yaml: %+v", info)
@@ -313,9 +324,11 @@ func TestSyncerPollAndDirectionalSync(t *testing.T) {
 	procYAML := filepath.Join(tmp, claimedJobID+"_input.yaml")
 	part1 := filepath.Join(tmp, claimedJobID+"_output_part1.log")
 	compLog := filepath.Join(tmp, claimedJobID+"_output.log")
+	artFile := filepath.Join(tmp, claimedJobID+"_screenshot.png")
 	_ = os.WriteFile(procYAML, []byte("status: running\n"), 0o600)
 	_ = os.WriteFile(part1, []byte("part1 line\n"), 0o600)
 	_ = os.WriteFile(compLog, []byte("final log\n"), 0o600)
+	_ = os.WriteFile(artFile, []byte("fake-png-bytes"), 0o600)
 
 	s.OnProcessingFile(context.Background(), claimedJobID, procYAML)
 	s.OnProcessingFile(context.Background(), claimedJobID, part1)
@@ -324,8 +337,8 @@ func TestSyncerPollAndDirectionalSync(t *testing.T) {
 	_ = os.WriteFile(procYAML, []byte("status: running\npid: 99\n"), 0o600)
 	s.OnProcessingFile(context.Background(), claimedJobID, procYAML)
 
-	// Trigger completion (uploads completed/ and deletes jobID_* from Drive processing/).
-	s.OnJobCompleted(context.Background(), claimedJobID, []string{compLog, procYAML})
+	// Trigger completion (uploads artifacts/, completed/, and deletes jobID_* from Drive processing/).
+	s.OnJobCompleted(context.Background(), claimedJobID, []string{compLog, procYAML}, []string{artFile})
 	if err := s.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -338,6 +351,11 @@ func TestSyncerPollAndDirectionalSync(t *testing.T) {
 	compFiles, _ := api.ListFiles(context.Background(), ids.Completed)
 	if len(compFiles) != 2 {
 		t.Fatalf("expected 2 files in Drive completed/, got %+v", compFiles)
+	}
+
+	artFiles, _ := api.ListFiles(context.Background(), ids.Artifacts)
+	if len(artFiles) != 1 || artFiles[0].Name != claimedJobID+"_screenshot.png" {
+		t.Fatalf("expected artifact in Drive artifacts/, got %+v", artFiles)
 	}
 }
 
@@ -417,6 +435,119 @@ func TestSyncerPollExportsGoogleDocAndNormalizes(t *testing.T) {
 	archiveFiles, _ := api.ListFiles(context.Background(), ids.Archive)
 	if len(archiveFiles) != 2 {
 		t.Fatalf("expected 2 docs in Drive archive/, got %+v", archiveFiles)
+	}
+}
+
+func TestSyncerSkipsBlankInboxDocUntilPopulated(t *testing.T) {
+	api := newFakeDriveAPI()
+	cfg := newTestGDriveConfig(t)
+	s, err := NewSyncerWithAPI(context.Background(), cfg, api, log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatalf("NewSyncerWithAPI: %v", err)
+	}
+	defer s.Close()
+
+	ids := s.FolderIDs()
+	api.mu.Lock()
+	api.nodes["blank-doc"] = &memNode{
+		id:           "blank-doc",
+		name:         "draft_job.yaml",
+		parentID:     ids.Inbox,
+		mimeType:     googleDocMime,
+		modifiedTime: "2026-12-01T10:00:00Z",
+		data:         []byte("\xEF\xBB\xBF   \r\n "),
+	}
+	api.mu.Unlock()
+
+	submitCount := 0
+	submitFn := func(originalName string, fetchAndArchive func(jobID string) ([]byte, error)) (bool, error) {
+		submitCount++
+		d, err := fetchAndArchive("20261201T100001Z")
+		if err != nil {
+			return false, err
+		}
+		if string(d) != "command: echo ready\n" {
+			t.Fatalf("unexpected payload %q", string(d))
+		}
+		return true, nil
+	}
+
+	// First and second polls while blank + unchanged modifiedTime: must not submit, and second poll must skip ExportGoogleDoc.
+	s.pollOnce(context.Background(), submitFn)
+	s.pollOnce(context.Background(), submitFn)
+
+	if submitCount != 0 {
+		t.Fatalf("expected 0 submissions while doc is blank, got %d", submitCount)
+	}
+	api.mu.Lock()
+	exports := api.exportCalls
+	api.mu.Unlock()
+	if exports != 1 {
+		t.Fatalf("expected blank-doc cache to limit ExportGoogleDoc to 1 call, got %d", exports)
+	}
+
+	// Now populate content and advance modifiedTime; next poll must claim and move to archive/.
+	api.mu.Lock()
+	api.nodes["blank-doc"].data = []byte("command: echo ready\n")
+	api.nodes["blank-doc"].modifiedTime = "2026-12-01T10:00:05Z"
+	api.mu.Unlock()
+
+	s.pollOnce(context.Background(), submitFn)
+	if submitCount != 1 {
+		t.Fatalf("expected 1 submission after populating doc, got %d", submitCount)
+	}
+	inboxFiles, _ := api.ListFiles(context.Background(), ids.Inbox)
+	if len(inboxFiles) != 0 {
+		t.Fatalf("expected Drive inbox empty after claiming populated doc, got %+v", inboxFiles)
+	}
+}
+
+func TestSyncerScratchpadDownload(t *testing.T) {
+	api := newFakeDriveAPI()
+	cfg := newTestGDriveConfig(t)
+	s, err := NewSyncerWithAPI(context.Background(), cfg, api, log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatalf("NewSyncerWithAPI: %v", err)
+	}
+	defer s.Close()
+
+	ids := s.FolderIDs()
+	api.mu.Lock()
+	api.nodes["sp-bin"] = &memNode{
+		id:       "sp-bin",
+		name:     "helper.ps1",
+		parentID: ids.Scratchpad,
+		mimeType: "text/plain",
+		data:     []byte("Write-Output 'from binary'\n"),
+	}
+	api.nodes["sp-doc"] = &memNode{
+		id:       "sp-doc",
+		name:     "notes",
+		parentID: ids.Scratchpad,
+		mimeType: googleDocMime,
+		data:     []byte("\xEF\xBB\xBFhello from doc\n"),
+	}
+	api.mu.Unlock()
+
+	list, err := s.ListScratchpadFiles(context.Background())
+	if err != nil || len(list) != 2 {
+		t.Fatalf("ListScratchpadFiles = (%v, %v), want 2 items", list, err)
+	}
+
+	tmp := t.TempDir()
+	dstBin := filepath.Join(tmp, "helper.ps1")
+	dstDoc := filepath.Join(tmp, "notes.txt")
+	if err := s.DownloadScratchpadFile(context.Background(), "helper.ps1", dstBin); err != nil {
+		t.Fatalf("DownloadScratchpadFile bin: %v", err)
+	}
+	if err := s.DownloadScratchpadFile(context.Background(), "notes", dstDoc); err != nil {
+		t.Fatalf("DownloadScratchpadFile doc: %v", err)
+	}
+
+	b1, _ := os.ReadFile(dstBin)
+	b2, _ := os.ReadFile(dstDoc)
+	if string(b1) != "Write-Output 'from binary'\n" || string(b2) != "hello from doc\n" {
+		t.Fatalf("unexpected scratchpad downloads: %q / %q", string(b1), string(b2))
 	}
 }
 

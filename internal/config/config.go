@@ -23,6 +23,7 @@ type Config struct {
 	ProcessingDir         string
 	CompletedDir          string
 	ArchiveDir            string
+	ArtifactsDir          string
 	ScriptType            string
 	ShellPath             string
 	PollInterval          time.Duration
@@ -104,6 +105,7 @@ func Load(envPath string) (*Config, error) {
 	cfg.ProcessingDir = filepath.Join(cfg.MessagingDir, "processing")
 	cfg.CompletedDir = filepath.Join(cfg.MessagingDir, "completed")
 	cfg.ArchiveDir = filepath.Join(cfg.MessagingDir, "archive")
+	cfg.ArtifactsDir = filepath.Join(cfg.MessagingDir, "artifacts")
 
 	if logRaw := get("DAEMON_LOG_FILE", ""); logRaw != "" {
 		cfg.DaemonLogFile = resolvePath(baseDir, logRaw)
@@ -230,7 +232,7 @@ func Load(envPath string) (*Config, error) {
 
 // EnsureDirs creates the messaging directory hierarchy if it does not exist.
 func (c *Config) EnsureDirs() error {
-	for _, dir := range []string{c.MessagingDir, c.InboxDir, c.ProcessingDir, c.CompletedDir, c.ArchiveDir} {
+	for _, dir := range []string{c.MessagingDir, c.InboxDir, c.ProcessingDir, c.CompletedDir, c.ArchiveDir, c.ArtifactsDir} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return fmt.Errorf("create directory %q: %w", dir, err)
 		}

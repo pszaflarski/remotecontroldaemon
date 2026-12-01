@@ -89,7 +89,7 @@ func (p *program) Stop(s service.Service) error {
 func main() {
 	envFlag := flag.String("env", "", "Path to .env configuration file")
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "Usage: %s [--env <path>] [run|install|uninstall|start|stop|status|init-remote|rclone-setup|gdrive-auth]\n", filepath.Base(os.Args[0]))
+		fmt.Fprintf(os.Stderr, "Usage: %s [--env <path>] [run|install|uninstall|start|stop|status|init-remote|scratchpad-list|scratchpad-get <name> <dest>|rclone-setup|gdrive-auth]\n", filepath.Base(os.Args[0]))
 		flag.PrintDefaults()
 	}
 	flag.Parse()
@@ -167,6 +167,8 @@ func main() {
 			fmt.Printf("  processing=%s\n", ids.Processing)
 			fmt.Printf("  completed=%s\n", ids.Completed)
 			fmt.Printf("  archive=%s\n", ids.Archive)
+			fmt.Printf("  scratchpad=%s\n", ids.Scratchpad)
+			fmt.Printf("  artifacts=%s\n", ids.Artifacts)
 		} else if cfg.RcloneEnabled {
 			syncer, sErr := rclone.NewSyncer(ctx, cfg, logger)
 			if sErr != nil {
@@ -178,6 +180,70 @@ func main() {
 		} else {
 			fmt.Println("No remote sync backend enabled (set GDRIVE_ENABLED=true or RCLONE_ENABLED=true in .env).")
 		}
+		return
+	case "scratchpad-list":
+		ctx := context.Background()
+		if cfg.GDriveEnabled {
+			syncer, sErr := gdrive.NewSyncer(ctx, cfg, logger)
+			if sErr != nil {
+				logger.Fatalf("scratchpad-list (gdrive) failed: %v", sErr)
+			}
+			files, lErr := syncer.ListScratchpadFiles(ctx)
+			_ = syncer.Close()
+			if lErr != nil {
+				logger.Fatalf("scratchpad-list failed: %v", lErr)
+			}
+			for _, f := range files {
+				fmt.Printf("%s\t%s\n", f.Name, f.MimeType)
+			}
+		} else if cfg.RcloneEnabled {
+			syncer, sErr := rclone.NewSyncer(ctx, cfg, logger)
+			if sErr != nil {
+				logger.Fatalf("scratchpad-list (rclone) failed: %v", sErr)
+			}
+			files, lErr := syncer.ListScratchpadFiles(ctx)
+			_ = syncer.Close()
+			if lErr != nil {
+				logger.Fatalf("scratchpad-list failed: %v", lErr)
+			}
+			for _, name := range files {
+				fmt.Println(name)
+			}
+		} else {
+			logger.Fatalf("scratchpad-list requires GDRIVE_ENABLED=true or RCLONE_ENABLED=true")
+		}
+		return
+	case "scratchpad-get":
+		if flag.NArg() < 3 {
+			logger.Fatalf("usage: %s [--env <path>] scratchpad-get <remote-name> <local-dest>", filepath.Base(os.Args[0]))
+		}
+		remoteName := flag.Arg(1)
+		localDest := flag.Arg(2)
+		ctx := context.Background()
+		if cfg.GDriveEnabled {
+			syncer, sErr := gdrive.NewSyncer(ctx, cfg, logger)
+			if sErr != nil {
+				logger.Fatalf("scratchpad-get (gdrive) failed: %v", sErr)
+			}
+			dErr := syncer.DownloadScratchpadFile(ctx, remoteName, localDest)
+			_ = syncer.Close()
+			if dErr != nil {
+				logger.Fatalf("scratchpad-get failed: %v", dErr)
+			}
+		} else if cfg.RcloneEnabled {
+			syncer, sErr := rclone.NewSyncer(ctx, cfg, logger)
+			if sErr != nil {
+				logger.Fatalf("scratchpad-get (rclone) failed: %v", sErr)
+			}
+			dErr := syncer.DownloadScratchpadFile(ctx, remoteName, localDest)
+			_ = syncer.Close()
+			if dErr != nil {
+				logger.Fatalf("scratchpad-get failed: %v", dErr)
+			}
+		} else {
+			logger.Fatalf("scratchpad-get requires GDRIVE_ENABLED=true or RCLONE_ENABLED=true")
+		}
+		fmt.Printf("downloaded %s -> %s\n", remoteName, localDest)
 		return
 	case "rclone-setup":
 		if err := rclone.SetupInteractive(context.Background(), cfg, os.Stdin, os.Stdout, os.Stderr); err != nil {

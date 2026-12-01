@@ -29,6 +29,7 @@ func newTestConfig(t *testing.T, scriptType string) *config.Config {
 		ProcessingDir:       filepath.Join(base, "messaging", "processing"),
 		CompletedDir:        filepath.Join(base, "messaging", "completed"),
 		ArchiveDir:          filepath.Join(base, "messaging", "archive"),
+		ArtifactsDir:        filepath.Join(base, "messaging", "artifacts"),
 		ScriptType:          scriptType,
 		PollInterval:        50 * time.Millisecond,
 		LogRotationInterval: 60 * time.Second,
@@ -432,6 +433,7 @@ type recordingRemoteSync struct {
 	mu        sync.Mutex
 	events    []string
 	completed []string
+	artifacts []string
 }
 
 func (r *recordingRemoteSync) OnProcessingFile(_ context.Context, jobID, localPath string) {
@@ -440,12 +442,15 @@ func (r *recordingRemoteSync) OnProcessingFile(_ context.Context, jobID, localPa
 	r.events = append(r.events, "proc:"+filepath.Base(localPath))
 }
 
-func (r *recordingRemoteSync) OnJobCompleted(_ context.Context, jobID string, completedFiles []string) {
+func (r *recordingRemoteSync) OnJobCompleted(_ context.Context, jobID string, completedFiles, artifactFiles []string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.events = append(r.events, "done:"+jobID)
 	for _, p := range completedFiles {
 		r.completed = append(r.completed, filepath.Base(p))
+	}
+	for _, p := range artifactFiles {
+		r.artifacts = append(r.artifacts, filepath.Base(p))
 	}
 }
 
@@ -522,7 +527,7 @@ func (s *slowHandleHoldingSync) OnProcessingFile(_ context.Context, _ string, lo
 	}()
 }
 
-func (s *slowHandleHoldingSync) OnJobCompleted(context.Context, string, []string) {}
+func (s *slowHandleHoldingSync) OnJobCompleted(context.Context, string, []string, []string) {}
 
 func TestRunnerSlowRemoteSyncOpenHandleDoesNotLeaveStaleStatus(t *testing.T) {
 	if runtime.GOOS != "windows" {
@@ -572,5 +577,58 @@ func TestRunnerSlowRemoteSyncOpenHandleDoesNotLeaveStaleStatus(t *testing.T) {
 	}
 	if len(procEntries) != 0 {
 		t.Fatalf("expected processing/ empty, got %d items", len(procEntries))
+	}
+}
+
+func TestRunnerCollectsJobArtifacts(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows-specific artifact collection test")
+	}
+
+	cfg := newTestConfig(t, "ps1")
+	idGen := NewIDGenerator(cfg.ProcessingDir, cfg.CompletedDir, cfg.ArchiveDir)
+	runner := NewRunner(cfg, idGen, discardLogger())
+	rec := &recordingRemoteSync{}
+	runner.SetRemoteSync(rec)
+
+	jobID := idGen.Next()
+	origName := "with_artifact.yaml"
+	archivedPath := filepath.Join(cfg.ArchiveDir, jobID+"_"+origName)
+	inputContent := "command: |\n  Set-Content -Path (Join-Path $env:RC_ARTIFACTS_DIR 'evidence.txt') -Value 'proof'\n  Write-Output 'done'\n"
+	if err := os.WriteFile(archivedPath, []byte(inputContent), 0o600); err != nil {
+		t.Fatalf("write input: %v", err)
+	}
+
+	runner.ExecuteClaimedFile(context.Background(), jobID, origName, archivedPath)
+
+	wantArtifact := jobID + "_evidence.txt"
+	artifactBytes, err := os.ReadFile(filepath.Join(cfg.ArtifactsDir, wantArtifact))
+	if err != nil {
+		t.Fatalf("expected artifact %q in artifacts/: %v", wantArtifact, err)
+	}
+	if !strings.Contains(string(artifactBytes), "proof") {
+		t.Fatalf("unexpected artifact content: %q", string(artifactBytes))
+	}
+
+	rawMeta, err := os.ReadFile(filepath.Join(cfg.CompletedDir, jobID+"_input.yaml"))
+	if err != nil {
+		t.Fatalf("read completed yaml: %v", err)
+	}
+	var meta ProcessingYAML
+	if err := yaml.Unmarshal(rawMeta, &meta); err != nil {
+		t.Fatalf("unmarshal yaml: %v", err)
+	}
+	if len(meta.Artifacts) != 1 || meta.Artifacts[0] != wantArtifact {
+		t.Fatalf("meta.Artifacts = %v, want [%s]", meta.Artifacts, wantArtifact)
+	}
+
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	if len(rec.artifacts) != 1 || rec.artifacts[0] != wantArtifact {
+		t.Fatalf("RemoteSync artifacts = %v, want [%s]", rec.artifacts, wantArtifact)
+	}
+
+	if procEntries, _ := os.ReadDir(cfg.ProcessingDir); len(procEntries) != 0 {
+		t.Fatalf("expected processing/ empty after artifact cleanup, got %d items", len(procEntries))
 	}
 }

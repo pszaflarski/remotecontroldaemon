@@ -35,9 +35,10 @@ type ProcessingYAML struct {
 	Duration        string `yaml:"duration,omitempty"`
 	ExitCode        *int   `yaml:"exit_code,omitempty"`
 	ArchivedInput   string `yaml:"archived_input,omitempty"`
-	ConsolidatedLog string `yaml:"consolidated_log,omitempty"`
-	LogPartsCount   int    `yaml:"log_parts_count,omitempty"`
-	Error           string `yaml:"error,omitempty"`
+	ConsolidatedLog string   `yaml:"consolidated_log,omitempty"`
+	LogPartsCount   int      `yaml:"log_parts_count,omitempty"`
+	Artifacts       []string `yaml:"artifacts,omitempty"`
+	Error           string   `yaml:"error,omitempty"`
 }
 
 // IDGenerator produces collision-safe UTC timestamp job IDs.
