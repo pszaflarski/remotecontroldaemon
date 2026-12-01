@@ -1,25 +1,191 @@
 # RemoteControlDaemon (`rcdaemon`)
 
-A lightweight, cross-platform Go daemon that watches a YAML `inbox/` directory, executes commands via generated OS-native wrapper scripts (`ps1`, `bat`, or `sh`) with concurrent job support, streams time-sliced logs (`_output_part{n}.log`), consolidates logs on completion, and installs cleanly as a privileged Windows Service (`LocalSystem`) or Linux `systemd` service (`root`).
+Let AI assistants (like the consumer Gemini app) or remote workflows run commands on your Windows or Linux computer via Google Drive—no open firewall ports, port forwarding, or inbound SSH required.
 
-## Folder Lifecycle
+`rcdaemon` watches a Google Drive (or local synced) `inbox/` folder for YAML job files, runs them using your machine's native shell (`ps1`, `bat`, or `sh`), streams live logs to `processing/`, saves finished outputs to `completed/`, and uploads supplementary deliverables (diffs, reports, screenshots) to `artifacts/`.
+
+---
+
+## Quick Start (4 Steps)
+
+### Step 1: Build & Create `.env`
+
+Requires Go (`go` 1.22+). From the repository folder:
+
+```powershell
+# Windows
+go build -o rcdaemon.exe ./cmd/rcdaemon
+Copy-Item .env.example .env
+```
+
+```bash
+# Linux
+go build -o rcdaemon ./cmd/rcdaemon
+cp .env.example .env
+```
+
+Open `.env` and optionally set `COMPUTER_NAME` (leave blank/`auto` to use your machine's lowercased hostname).
+
+---
+
+### Step 2: Choose How to Sync With Google Drive
+
+Pick **one** of the three sync methods below:
+
+| Method | Best For | Works Before Login (Service)? | OS Support | GCP OAuth Setup? | Notes |
+| --- | --- | --- | --- | --- | --- |
+| **A. Direct Google Drive API** *(Recommended)* | Reliable unattended 24/7 operation with Gemini | Yes (`LocalSystem` / `root`) | Windows & Linux | One-time (free) | Supports raw `.yaml` + Google Docs, auto-publishes Drive folder IDs in `host_info.yaml`, supports `scratchpad-get` |
+| **B. Google Drive for Desktop** *(Easiest)* | Quickest local setup with zero API/OAuth config | No (requires signed-in user) | Windows & macOS | None | Simplest setup, but has important service/feature limitations (see below) |
+| **C. `rclone`** *(Alternative)* | Non-Drive remotes (Dropbox, OneDrive, S3, SFTP) | Yes (`LocalSystem` / `root`) | Windows & Linux | Required for Drive | External binary; Google Drive remotes in `rclone` also require your own GCP OAuth credentials |
+
+#### Option A: Direct Google Drive API (Recommended)
+
+Runs directly inside `rcdaemon` using an OAuth 2.0 refresh token—works headlessly before user login on Windows and Linux with no external binary.
+
+1. **Create Google Cloud OAuth Desktop credentials:**
+   - Open Google Cloud Console → select or create a project → enable the **Google Drive API**.
+   - Configure the **OAuth consent screen** (External or Internal).
+     - **Important:** If using an **External** personal Gmail consent screen, click **Publish App** (you can leave it unverified for personal use) so refresh tokens do not expire after 7 days (Testing mode tokens expire in 7 days).
+   - Go to **Credentials → Create Credentials → OAuth client ID → Desktop app**, download the JSON, and save it as `gdrive_credentials.json` next to `.env` (or set `GDRIVE_CREDENTIALS_FILE` in `.env`).
+2. **Run one-time authorization:**
+   ```powershell
+   .\rcdaemon.exe --env .\.env gdrive-auth
+   ```
+   Sign in via your browser. This saves `gdrive_token.json`, creates `RemoteControlMessaging/<COMPUTER_NAME>/{inbox,processing,completed,archive,scratchpad,artifacts}` on Drive, publishes `host_info.yaml`, and prints `GDRIVE_FOLDER_ID=...`.
+   *(You can re-verify folders anytime with `.\rcdaemon.exe --env .\.env init-remote`, and inspect/fetch `scratchpad/` files with `scratchpad-list` / `scratchpad-get <name> <dest>`.)*
+3. **Enable Drive sync in `.env`:**
+   ```dotenv
+   GDRIVE_ENABLED=true
+   # Optionally pin the printed folder ID:
+   GDRIVE_FOLDER_ID=<printed-folder-id>
+   ```
+
+#### Option B: Google Drive for Desktop (No GCP Project)
+
+If you already use **Google Drive for Desktop** and want to skip Google Cloud OAuth setup completely, you can let Google Drive for Desktop sync the messaging folders and point `rcdaemon` at the local path:
+
+1. Leave `GDRIVE_ENABLED=false` and `RCLONE_ENABLED=false` in `.env`.
+2. Point `MESSAGING_DIR` to a folder inside your synced Google Drive (for example, `G:\My Drive\RemoteControlMessaging\<COMPUTER_NAME>` or a mirrored local Drive folder):
+   ```dotenv
+   MESSAGING_DIR=G:\My Drive\RemoteControlMessaging\my-pc
+   GDRIVE_ENABLED=false
+   RCLONE_ENABLED=false
+   ```
+3. Run `rcdaemon` inside your logged-in user session (`.\rcdaemon.exe --env .\.env run` or a user logon task).
+
+> [!IMPORTANT]
+> **Limitations of Google Drive for Desktop mode:**
+> - **Requires an active user login (not `LocalSystem`):** Google Drive for Desktop runs in your signed-in user session. On Windows, the `LocalSystem` service account cannot access user-mounted `G:\` virtual drives and will not sync before login. If you want background startup, run `rcdaemon` via a user logon task (or switch Google Drive for Desktop to **Mirror files** mode, noting it still only syncs while logged in).
+> - **Windows & macOS only:** Google Drive for Desktop is not available on Linux.
+> - **Raw `.yaml` files only (no Google Docs export):** Native Google Docs appear on disk as `.gdoc` shortcut stubs rather than readable text, so remote agents must upload raw `.yaml` files.
+> - **No automatic Drive folder IDs in `host_info.yaml`:** Because `rcdaemon` is not calling the Drive API, it does not auto-publish Google Drive folder IDs (`inbox_id`, `completed_id`, etc.) to `host_info.yaml`—agents navigate by folder path (or a manually written `host_info.yaml`).
+> - **Local `scratchpad/` access instead of `scratchpad-get`:** The `scratchpad-list` / `scratchpad-get` CLI helpers require `GDRIVE_ENABLED=true` or `RCLONE_ENABLED=true`; in desktop-sync mode, job scripts can read `scratchpad/` directly from the local synced folder path.
+
+#### Option C: Alternative Sync via `rclone` (Dropbox, OneDrive, S3, SFTP, etc.)
+
+Use `rclone` if you want headless sync with another cloud provider (or prefer an `rclone`-managed workflow).
+
+> [!NOTE]
+> `rclone` retired its built-in public `client_id` / `client_secret` for Google Drive, so configuring a Google Drive remote in `rclone` also requires creating your own Google Cloud OAuth Desktop credentials. For Google Drive, **Option A (`GDRIVE_ENABLED=true`)** is recommended because it requires no external binary, avoids per-poll subprocess overhead, and supports Google Docs in `inbox/`.
+
+1. **Install `rclone`:**
+   - Windows: `winget install Rclone.Rclone`
+   - Linux: install via your package manager or `https://rclone.org/install/`.
+2. **Run one-time `rclone` authorization:**
+   ```powershell
+   .\rcdaemon.exe --env .\.env rclone-setup
+   ```
+   Follow the prompts to create a remote named `gdrive` (for Google Drive, provide your GCP OAuth `client_id` and `client_secret`, or choose any other `rclone` remote type). `rcdaemon` creates the remote subfolders automatically and prints the exact `RCLONE_BIN` path.
+3. **Enable `rclone` sync in `.env`:**
+   ```dotenv
+   RCLONE_ENABLED=true
+   RCLONE_BIN=<printed-full-path-to-rclone.exe>
+   RCLONE_CONFIG_FILE=rclone.conf
+   RCLONE_REMOTE=gdrive:RemoteControlMessaging
+   ```
+
+---
+
+### Step 3: Run & Install as a Background Service
+
+#### 1. Test interactively first
+```powershell
+# Windows
+.\rcdaemon.exe --env .\.env run
+```
+```bash
+# Linux
+./rcdaemon --env ./.env run
+```
+Confirm it starts cleanly (and creates/syncs `RemoteControlMessaging/<COMPUTER_NAME>/` if using Option A or C), then press `Ctrl+C`.
+
+#### 2. Install as a background service *(recommended for Option A & Option C)*
+
+**Windows Service** (runs as `LocalSystem`; open an **Administrator** PowerShell):
+```powershell
+.\rcdaemon.exe --env C:\path\to\RemoteControlDaemon\.env install
+.\rcdaemon.exe start
+.\rcdaemon.exe status
+```
+To restart, stop, or remove later:
+```powershell
+Restart-Service RemoteControlDaemon
+.\rcdaemon.exe stop
+.\rcdaemon.exe uninstall
+```
+
+**Linux `systemd` Service** (runs as `root` with `Restart=always`):
+```bash
+sudo ./rcdaemon --env /opt/rcdaemon/.env install
+sudo ./rcdaemon start
+sudo ./rcdaemon status
+```
+
+---
+
+### Step 4: Connect Your Consumer Gemini App (Skills)
+
+When using Option A (`GDRIVE_ENABLED=true`) or Option C (`RCLONE_ENABLED=true`), each daemon automatically publishes `RemoteControlMessaging/<COMPUTER_NAME>/host_info.yaml` on startup containing its OS, supported shells, and subfolder info.
+
+Set up the **base skill** first in the consumer Gemini app (`gemini.google.com`), then optionally add lightweight persona overlays that delegate all Drive queue mechanics to it:
+
+1. **Base skill (required):** **[skills/remote-control-operator.md](skills/remote-control-operator.md)** — Save as **`remote-control-operator`**. Handles dynamic `host_info.yaml` discovery, raw `.yaml` file upload, `inbox/` readiness, `scratchpad/`, and `artifacts/`.
+2. **Lightweight persona overlays (optional — delegate to `remote-control-operator`):**
+   - **[skills/tech-support.md](skills/tech-support.md)** — Save as **`tech-support`**. Friendly, plain-language helper for non-technical users.
+   - **[skills/coding-agent.md](skills/coding-agent.md)** — Save as **`coding-agent`**. Project-focused coding assistant making heavy use of `scratchpad/` (project notes, staged scripts/patches) and `artifacts/` (diffs, test/build reports, previews).
+
+**Quick test:** Ask Gemini *"Which computers are available, and how much free disk space do I have?"*
+
+---
+
+## Security Checklist
+
+Because `rcdaemon` executes commands from `inbox/` (as `LocalSystem` / `root` when installed as a service):
+1. **Restrict permissions** on your Google Drive folder, local `messaging/` directory (especially `inbox/`), `.env`, and OAuth credential/token files so only you can create or modify jobs.
+2. **Write atomically** when dropping local jobs into `inbox/`: write to `job.yaml.tmp` first, then rename to `job.yaml` so the daemon never reads a partial file.
+3. **Audit `completed/` and `archive/`**: every job preserves the original YAML in `archive/`, plus the generated script, metadata YAML, and full stdout/stderr log ending with `{script} ended successfully` or `{script} failed` in `completed/`.
+
+---
+
+## Reference & Advanced Details
+
+### Folder Lifecycle & Directional Sync Rule
 
 ```text
 messaging/
-  inbox/       <- Drop non-blank {name}.yaml here (write to .tmp then rename atomically; blank files are ignored)
+  inbox/       <- Drop non-blank {name}.yaml here (blank files are ignored)
   archive/     <- Original inbox YAML moved here as {UTC}_{name}.yaml on claim
   processing/  <- Active {UTC}_input.yaml, {UTC}_input.{ps1|bat|sh}, {UTC}_output_part{n}.log
   completed/   <- Final {UTC}_input.yaml, {UTC}_input.{ext}, and consolidated {UTC}_output.log
   artifacts/   <- Supplementary files written by jobs to $RC_ARTIFACTS_DIR ({UTC}_<filename>)
 ```
+*(Remote sync also provisions a `scratchpad/` folder on Drive/remote that the daemon never modifies or deletes, for agent notes, drafts, and staged scripts fetched via `scratchpad-get`.)*
 
-### Environment Variables Injected Into Every Job
-- `RC_JOB_ID`: Job UTC ID (`YYYYMMDDTHHMMSSZ`)
-- `RC_ARTIFACTS_DIR`: Per-job staging directory; any files written here are collected into `artifacts/` (and uploaded to remote `artifacts/`) and listed under `artifacts:` in `{UTC}_input.yaml`
-- `RC_COMPUTER_NAME`: Configured `COMPUTER_NAME`
-- `RC_DAEMON_BIN` & `RC_ENV_FILE`: Full paths to the `rcdaemon` binary and `.env` (for helper commands such as `scratchpad-get`)
+**Directional sync rule (for Direct Drive API & `rclone`):**
+- Remote agents **only write** new jobs to `inbox/` (and working files to `scratchpad/`) and **only read** from `processing/`, `completed/`, `archive/`, and `artifacts/`.
+- `rcdaemon` downloads each new inbox job, moves it remotely from `inbox/` → `archive/{UTC}_{name}.yaml`, mirrors `{UTC}_input.*` and closed `{UTC}_output_part{n}.log` slices to `processing/`, and on completion uploads `{UTC}_input.*` + consolidated `{UTC}_output.log` to `completed/` (and supplementary outputs to `artifacts/`) while cleaning `processing/`.
 
-## Input YAML Schema
+### Input YAML Schema
 
 ```yaml
 command: "echo Hello World"
@@ -29,7 +195,13 @@ command: "echo Hello World"
 # timeout_seconds: 300   # overrides DEFAULT_JOB_TIMEOUT
 ```
 
-### Generated Processing YAML (`{UTC}_input.yaml`)
+### Environment Variables Injected Into Every Job
+- `RC_JOB_ID`: Job UTC ID (`YYYYMMDDTHHMMSSZ`)
+- `RC_ARTIFACTS_DIR`: Per-job staging directory; any files written here are collected into `artifacts/` (and uploaded to remote `artifacts/`) and listed under `artifacts:` in `{UTC}_input.yaml`
+- `RC_COMPUTER_NAME`: Configured `COMPUTER_NAME`
+- `RC_DAEMON_BIN` & `RC_ENV_FILE`: Full paths to the `rcdaemon` binary and `.env` (for helper commands such as `scratchpad-get`)
+
+### Generated Job Metadata (`{UTC}_input.yaml`)
 
 ```yaml
 input file name: example.yaml
@@ -47,14 +219,14 @@ consolidated_log: 20261130T180501Z_output.log
 log_parts_count: 1
 ```
 
-## Configuration (`.env`)
+### Full `.env` Configuration Reference
 
 Copy `.env.example` to `.env` (or pass `--env /path/to/.env`). Relative paths such as `MESSAGING_DIR=messaging` are resolved relative to the directory containing the loaded `.env` file, so running as a Windows Service from `System32` works reliably. Real OS environment variables override `.env` entries.
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `COMPUTER_NAME` | *(hostname)* | Per-machine folder name under remote root (`RemoteControlMessaging/<COMPUTER_NAME>/{inbox,processing,completed,archive}`; blank/`auto` uses lowercased OS hostname) |
-| `MESSAGING_DIR` | `messaging` | Root directory containing `inbox`, `processing`, `completed`, `archive` |
+| `COMPUTER_NAME` | *(hostname)* | Per-machine folder name under remote root (`RemoteControlMessaging/<COMPUTER_NAME>/...`; blank/`auto` uses lowercased OS hostname) |
+| `MESSAGING_DIR` | `messaging` | Root directory containing `inbox`, `processing`, `completed`, `archive`, `artifacts` |
 | `SCRIPT_TYPE` | `auto` | `auto` (`ps1` on Windows, `sh` on Linux/macOS), `ps1`, `bat`, or `sh` |
 | `SHELL_PATH` | *(empty)* | Optional explicit shell executable (`pwsh`, `powershell.exe`, `cmd.exe`, `/bin/bash`, `/bin/sh`) |
 | `POLL_INTERVAL` | `1s` | How frequently `inbox/` is scanned |
@@ -79,126 +251,10 @@ Copy `.env.example` to `.env` (or pass `--env /path/to/.env`). Relative paths su
 | `RCLONE_REMOTE` | `gdrive:RemoteControlMessaging` | Remote root folder path in `rclone` (`remote:Folder`) |
 | `RCLONE_POLL_INTERVAL` | `5s` | How often remote `inbox/` is polled via `rclone` |
 
-## Building
-
-### Windows
-```powershell
-go build -o rcdaemon.exe ./cmd/rcdaemon
-```
-
 ### Cross-Compiling for Linux (from Windows)
+
 ```powershell
 $env:GOOS = "linux"
 $env:GOARCH = "amd64"
 go build -o rcdaemon-linux ./cmd/rcdaemon
 ```
-
-## Running & Service Installation
-
-### Interactive Mode (for testing)
-```powershell
-.\rcdaemon.exe --env .\.env run
-```
-
-### Windows Service (runs as `LocalSystem` with Administrator/SYSTEM privileges)
-Run in an **elevated (Administrator)** PowerShell terminal:
-```powershell
-.\rcdaemon.exe --env C:\path\to\RemoteControlDaemon\.env install
-.\rcdaemon.exe start
-.\rcdaemon.exe status
-```
-To stop or remove:
-```powershell
-.\rcdaemon.exe stop
-.\rcdaemon.exe uninstall
-```
-
-### Linux `systemd` Service (runs as `root` with `Restart=always`)
-```bash
-sudo ./rcdaemon --env /opt/rcdaemon/.env install
-sudo ./rcdaemon start
-sudo ./rcdaemon status
-```
-
-## Unattended Google Drive Sync (Recommended: Direct Drive API)
-
-Built-in Google Drive sync runs directly inside the `rcdaemon` service using an OAuth 2.0 refresh token, so it works headlessly before user login on Windows and on Linux without Google Drive for Desktop or an external `rclone` binary. It supports `.yaml`/`.yml` files as well as native Google Docs in `inbox/`, and publishes Drive folder IDs in `host_info.yaml`.
-
-**Directional sync rule:**
-- Remote agents **only write** `*.yaml` / `*.yml` files (or Google Docs) into Google Drive `inbox/` and **only read** from `processing/`, `completed/`, `archive/`, and `artifacts/`.
-- `rcdaemon` downloads each new inbox job, moves it on Drive from `inbox/` → `archive/{UTC}_{name}.yaml`, mirrors `{UTC}_input.*` and closed `{UTC}_output_part{n}.log` slices to Drive `processing/`, and on completion uploads `{UTC}_input.*` + consolidated `{UTC}_output.log` to Drive `completed/` (and supplementary outputs to `artifacts/`) while cleaning Drive `processing/`.
-
-### Step-by-step setup
-
-1. **Create Google Cloud OAuth Desktop credentials:**
-   - Open Google Cloud Console → select/create a project → enable the **Google Drive API**.
-   - Configure **OAuth consent screen** (External or Internal).
-     - **Important:** If using an **External** personal Gmail consent screen, click **Publish App** (keep it unverified/personal with just yourself as user, or switch to Production) so refresh tokens do not expire after 7 days (Testing mode tokens expire in 7 days).
-   - Go to **Credentials → Create Credentials → OAuth client ID → Desktop app**, download the JSON, and save it as `gdrive_credentials.json` next to `.env` (or set `GDRIVE_CREDENTIALS_FILE` in `.env`).
-2. **Run one-time authorization:**
-   ```powershell
-   .\rcdaemon.exe --env .\.env gdrive-auth
-   ```
-   Complete the browser sign-in. This saves `gdrive_token.json` and creates/verifies the `RemoteControlMessaging/<COMPUTER_NAME>/{inbox,processing,completed,archive,scratchpad,artifacts}` folders on Google Drive, printing `GDRIVE_FOLDER_ID=...` and the host folder URL. You can also create/verify folders anytime with `.\rcdaemon.exe --env .\.env init-remote`, and inspect/fetch `scratchpad/` files with `scratchpad-list` / `scratchpad-get <name> <dest>`.
-3. **Enable Drive sync in `.env`:**
-   ```dotenv
-   GDRIVE_ENABLED=true
-   # Optionally pin the printed folder ID:
-   GDRIVE_FOLDER_ID=<printed-folder-id>
-   ```
-4. **Restart the service** (Administrator PowerShell on Windows):
-   ```powershell
-   Restart-Service RemoteControlDaemon
-   ```
-
-## Alternative: Unattended Remote Sync via `rclone`
-
-Using `rclone` lets `rcdaemon` sync headlessly with any `rclone`-supported cloud storage backend (Dropbox, OneDrive, S3, SFTP, Google Drive, etc.) before user login on **Windows** and **Linux**, without Google Drive for Desktop.
-
-> [!NOTE]
-> `rclone` retired its built-in public `client_id` / `client_secret` for Google Drive, so configuring a Google Drive remote in `rclone` also requires creating your own Google Cloud OAuth Desktop credentials. For Google Drive, the built-in `GDRIVE_ENABLED=true` backend above is recommended because it requires no external binary, avoids per-poll subprocess overhead, and supports Google Docs in `inbox/`.
-
-**Directional sync rule:**
-- Remote agents **only write** `*.yaml` / `*.yml` files into remote `inbox/` and **only read** from `processing/`, `completed/`, `archive/`, and `artifacts/`.
-- `rcdaemon` downloads each new inbox YAML, moves it remotely from `inbox/` → `archive/{UTC}_{name}.yaml`, mirrors `{UTC}_input.*` and closed `{UTC}_output_part{n}.log` slices to remote `processing/`, and on completion uploads `{UTC}_input.*` + consolidated `{UTC}_output.log` to remote `completed/` (and supplementary outputs to `artifacts/`) while cleaning remote `processing/`.
-
-### Step-by-step setup
-
-1. **Install `rclone`:**
-   - Windows:
-     ```powershell
-     winget install Rclone.Rclone
-     ```
-   - Linux: install via your package manager or `https://rclone.org/install/`.
-2. **Run one-time `rclone` authorization:**
-   ```powershell
-   .\rcdaemon.exe --env .\.env rclone-setup
-   ```
-   Follow `rclone`'s prompts to create a remote named `gdrive` (for Google Drive, provide your Google Cloud OAuth `client_id` and `client_secret`, or configure any other `rclone` remote type) and sign in. `rcdaemon` will automatically create/verify `RemoteControlMessaging/<COMPUTER_NAME>/{inbox,processing,completed,archive,scratchpad,artifacts}` on the remote and print the exact `RCLONE_BIN` path.
-3. **Enable `rclone` sync in `.env`:**
-   ```dotenv
-   RCLONE_ENABLED=true
-   RCLONE_BIN=<printed-full-path-to-rclone.exe>
-   RCLONE_CONFIG_FILE=rclone.conf
-   RCLONE_REMOTE=gdrive:RemoteControlMessaging
-   ```
-4. **Restart the service** (Administrator PowerShell on Windows):
-   ```powershell
-   Restart-Service RemoteControlDaemon
-   ```
-
-## Consumer Gemini App Skills (Dynamic Discovery)
-
-Each daemon automatically publishes `<root>/<COMPUTER_NAME>/host_info.yaml` on startup and `init-remote` containing its OS, supported shells, and subfolder IDs. Set up the base skill first, then optionally add lightweight persona overlays that delegate all Drive queue mechanics to it:
-
-1. **Base skill (required):** **[skills/remote-control-operator.md](skills/remote-control-operator.md)** — Save as **`remote-control-operator`**. Handles dynamic `host_info.yaml` discovery, raw `.yaml` file upload, `inbox/` readiness, `scratchpad/`, and `artifacts/`.
-2. **Lightweight persona overlays (delegate to `remote-control-operator`):**
-   - **[skills/tech-support.md](skills/tech-support.md)** — Save as **`tech-support`**. Friendly, plain-language helper for non-technical users.
-   - **[skills/coding-agent.md](skills/coding-agent.md)** — Save as **`coding-agent`**. Project-focused coding assistant making heavy use of `scratchpad/` (project notes, staged scripts/patches) and `artifacts/` (diffs, test/build reports, previews).
-
-## Security Checklist
-
-Because `rcdaemon` executes commands from `inbox/` with `LocalSystem` / `root` privileges:
-1. **Restrict directory ACLs/permissions** on `messaging/` (especially `inbox/`) and `.env` so only trusted administrators/processes can create or modify files.
-2. **Write atomically** when dropping jobs into `inbox/`: write to `job.yaml.tmp` first, then rename to `job.yaml` so the daemon never reads a partial file.
-3. **Audit `completed/` and `archive/`**: every job preserves the original YAML in `archive/`, the exact generated script, metadata YAML, and full stdout/stderr log ending with `{script} ended successfully` or `{script} failed` in `completed/`.
