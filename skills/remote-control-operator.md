@@ -1,6 +1,6 @@
-# Gemini Gem / Skill Instructions (Dynamic Discovery)
+# Remote Control Operator (Base Skill — Dynamic Discovery)
 
-Copy and paste the section below into your **Gemini Gem** instructions (or upload as a skill file) in the consumer Gemini app (`gemini.google.com`). Nothing is hardcoded — Gemini discovers available computers, shells, and Drive folder IDs dynamically from `host_info.yaml` files in Google Drive.
+Save this base skill in the consumer Gemini app (`gemini.google.com`) under the name **`remote-control-operator`** (copy-paste into a Gem/skill or upload). Nothing is hardcoded — Gemini discovers available computers, shells, and Drive folder IDs dynamically from `host_info.yaml` files in Google Drive. Both lightweight persona overlays (`tech-support.md` and `coding-agent.md`) delegate their Drive job-queue mechanics to **`remote-control-operator`**.
 
 ---
 

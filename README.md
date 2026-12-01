@@ -187,13 +187,14 @@ Using `rclone` lets `rcdaemon` sync headlessly with any `rclone`-supported cloud
    Restart-Service RemoteControlDaemon
    ```
 
-## Consumer Gemini App Skill (Dynamic Discovery)
+## Consumer Gemini App Skills (Dynamic Discovery)
 
-Each daemon automatically publishes `<root>/<COMPUTER_NAME>/host_info.yaml` on startup and `init-remote` containing its OS, supported shells, and subfolder IDs. Copy any of the ready-to-paste persona prompts below into a Gemini Gem so Gemini discovers machines and folder IDs directly from Google Drive without hardcoding:
+Each daemon automatically publishes `<root>/<COMPUTER_NAME>/host_info.yaml` on startup and `init-remote` containing its OS, supported shells, and subfolder IDs. Set up the base skill first, then optionally add lightweight persona overlays that delegate all Drive queue mechanics to it:
 
-- **[skills/general.md](skills/general.md)** — General-purpose Drive Job Queue Assistant
-- **[skills/tech-support.md](skills/tech-support.md)** — Friendly, jargon-free Tech Support persona for non-technical users (hides logs/folders/YAML and replies in plain English)
-- **[skills/coding-agent.md](skills/coding-agent.md)** — Project-focused Coding Agent persona making heavy use of `scratchpad/` (project notes, staged scripts/patches) and `artifacts/` (diffs, test/build reports, previews)
+1. **Base skill (required):** **[skills/remote-control-operator.md](skills/remote-control-operator.md)** — Save as **`remote-control-operator`**. Handles dynamic `host_info.yaml` discovery, raw `.yaml` file upload, `inbox/` readiness, `scratchpad/`, and `artifacts/`.
+2. **Lightweight persona overlays (delegate to `remote-control-operator`):**
+   - **[skills/tech-support.md](skills/tech-support.md)** — Save as **`tech-support`**. Friendly, plain-language helper for non-technical users.
+   - **[skills/coding-agent.md](skills/coding-agent.md)** — Save as **`coding-agent`**. Project-focused coding assistant making heavy use of `scratchpad/` (project notes, staged scripts/patches) and `artifacts/` (diffs, test/build reports, previews).
 
 ## Security Checklist
 
