@@ -186,7 +186,11 @@ Built-in Google Drive sync runs directly inside the `rcdaemon` service using an 
 
 ## Consumer Gemini App Skill (Dynamic Discovery)
 
-Each daemon automatically publishes `<root>/<COMPUTER_NAME>/host_info.yaml` on startup and `init-remote` containing its OS, supported shells, and subfolder IDs. Copy the ready-to-paste instructions from [GEMINI_SKILL.md](GEMINI_SKILL.md) into a Gemini Gem so Gemini discovers machines and folder IDs directly from Google Drive without hardcoding.
+Each daemon automatically publishes `<root>/<COMPUTER_NAME>/host_info.yaml` on startup and `init-remote` containing its OS, supported shells, and subfolder IDs. Copy any of the ready-to-paste persona prompts below into a Gemini Gem so Gemini discovers machines and folder IDs directly from Google Drive without hardcoding:
+
+- **[GEMINI_SKILL.md](GEMINI_SKILL.md)** — General-purpose Drive Job Queue Assistant
+- **[skills/tech-support.md](skills/tech-support.md)** — Friendly, jargon-free Tech Support persona for non-technical users (hides logs/folders/YAML and replies in plain English)
+- **[skills/coding-agent.md](skills/coding-agent.md)** — Project-focused Coding Agent persona making heavy use of `scratchpad/` (project notes, staged scripts/patches) and `artifacts/` (diffs, test/build reports, previews)
 
 ## Security Checklist
 
