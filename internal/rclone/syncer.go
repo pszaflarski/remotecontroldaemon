@@ -476,7 +476,7 @@ func SetupInteractive(ctx context.Context, cfg *config.Config, in io.Reader, out
 	}
 
 	fmt.Fprintf(out, "Starting interactive rclone setup using config file: %s\n", cfg.RcloneConfigFile)
-	fmt.Fprintf(out, "Tip: create a new remote named %q, choose Google Drive (drive), and leave client_id & client_secret blank.\n\n", remoteName)
+	fmt.Fprintf(out, "Tip: create a new remote named %q (for Google Drive, provide your own GCP OAuth client_id & client_secret).\n\n", remoteName)
 
 	cmd := exec.CommandContext(ctx, binPath, "--config", cfg.RcloneConfigFile, "config")
 	cmd.Stdin = in

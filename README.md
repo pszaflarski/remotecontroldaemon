@@ -120,46 +120,13 @@ sudo ./rcdaemon start
 sudo ./rcdaemon status
 ```
 
-## Unattended Google Drive Sync via `rclone` (Recommended — Zero GCP Project)
+## Unattended Google Drive Sync (Recommended: Direct Drive API)
 
-Using `rclone` lets `rcdaemon` talk directly to Google Drive headlessly before user login on both **Windows** and **Linux**, without Google Drive for Desktop and without creating a Google Cloud Console project.
-
-**Directional sync rule:**
-- Remote agents **only write** `*.yaml` / `*.yml` files into Google Drive `inbox/` and **only read** from `processing/`, `completed/`, and `archive/`.
-- `rcdaemon` downloads each new inbox YAML, moves it on Drive from `inbox/` → `archive/{UTC}_{name}.yaml`, mirrors `{UTC}_input.*` and closed `{UTC}_output_part{n}.log` slices to Drive `processing/`, and on completion uploads `{UTC}_input.*` + consolidated `{UTC}_output.log` to Drive `completed/` while cleaning Drive `processing/`.
-
-### Step-by-step setup
-
-1. **Install `rclone`:**
-   - Windows:
-     ```powershell
-     winget install Rclone.Rclone
-     ```
-   - Linux: install via your package manager or `https://rclone.org/install/`.
-2. **Run one-time `rclone` authorization:**
-   ```powershell
-   .\rcdaemon.exe --env .\.env rclone-setup
-   ```
-   Follow `rclone`'s prompts to create a remote named `gdrive` (type `drive` / Google Drive), leaving `client_id` and `client_secret` blank, and sign in via browser. `rcdaemon` will automatically create/verify `RemoteControlMessaging/<COMPUTER_NAME>/{inbox,processing,completed,archive}` on Drive and print the exact `RCLONE_BIN` path.
-3. **Enable `rclone` sync in `.env`:**
-   ```dotenv
-   RCLONE_ENABLED=true
-   RCLONE_BIN=<printed-full-path-to-rclone.exe>
-   RCLONE_CONFIG_FILE=rclone.conf
-   RCLONE_REMOTE=gdrive:RemoteControlMessaging
-   ```
-4. **Restart the service** (Administrator PowerShell on Windows):
-   ```powershell
-   Restart-Service RemoteControlDaemon
-   ```
-
-## Alternative: Direct Google Drive OAuth Sync (Without `rclone`)
-
-Built-in Google Drive sync runs directly inside the `rcdaemon` service using an OAuth 2.0 refresh token, so it works headlessly before user login on Windows and on Linux without Google Drive for Desktop.
+Built-in Google Drive sync runs directly inside the `rcdaemon` service using an OAuth 2.0 refresh token, so it works headlessly before user login on Windows and on Linux without Google Drive for Desktop or an external `rclone` binary. It supports `.yaml`/`.yml` files as well as native Google Docs in `inbox/`, and publishes Drive folder IDs in `host_info.yaml`.
 
 **Directional sync rule:**
-- Remote agents **only write** `*.yaml` / `*.yml` files into Google Drive `inbox/` and **only read** from `processing/`, `completed/`, and `archive/`.
-- `rcdaemon` downloads each new inbox YAML, moves it on Drive from `inbox/` → `archive/{UTC}_{name}.yaml`, mirrors `{UTC}_input.*` and closed `{UTC}_output_part{n}.log` slices to Drive `processing/`, and on completion uploads `{UTC}_input.*` + consolidated `{UTC}_output.log` to Drive `completed/` while cleaning Drive `processing/`.
+- Remote agents **only write** `*.yaml` / `*.yml` files (or Google Docs) into Google Drive `inbox/` and **only read** from `processing/`, `completed/`, `archive/`, and `artifacts/`.
+- `rcdaemon` downloads each new inbox job, moves it on Drive from `inbox/` → `archive/{UTC}_{name}.yaml`, mirrors `{UTC}_input.*` and closed `{UTC}_output_part{n}.log` slices to Drive `processing/`, and on completion uploads `{UTC}_input.*` + consolidated `{UTC}_output.log` to Drive `completed/` (and supplementary outputs to `artifacts/`) while cleaning Drive `processing/`.
 
 ### Step-by-step setup
 
@@ -178,6 +145,42 @@ Built-in Google Drive sync runs directly inside the `rcdaemon` service using an 
    GDRIVE_ENABLED=true
    # Optionally pin the printed folder ID:
    GDRIVE_FOLDER_ID=<printed-folder-id>
+   ```
+4. **Restart the service** (Administrator PowerShell on Windows):
+   ```powershell
+   Restart-Service RemoteControlDaemon
+   ```
+
+## Alternative: Unattended Remote Sync via `rclone`
+
+Using `rclone` lets `rcdaemon` sync headlessly with any `rclone`-supported cloud storage backend (Dropbox, OneDrive, S3, SFTP, Google Drive, etc.) before user login on **Windows** and **Linux**, without Google Drive for Desktop.
+
+> [!NOTE]
+> `rclone` retired its built-in public `client_id` / `client_secret` for Google Drive, so configuring a Google Drive remote in `rclone` also requires creating your own Google Cloud OAuth Desktop credentials. For Google Drive, the built-in `GDRIVE_ENABLED=true` backend above is recommended because it requires no external binary, avoids per-poll subprocess overhead, and supports Google Docs in `inbox/`.
+
+**Directional sync rule:**
+- Remote agents **only write** `*.yaml` / `*.yml` files into remote `inbox/` and **only read** from `processing/`, `completed/`, `archive/`, and `artifacts/`.
+- `rcdaemon` downloads each new inbox YAML, moves it remotely from `inbox/` → `archive/{UTC}_{name}.yaml`, mirrors `{UTC}_input.*` and closed `{UTC}_output_part{n}.log` slices to remote `processing/`, and on completion uploads `{UTC}_input.*` + consolidated `{UTC}_output.log` to remote `completed/` (and supplementary outputs to `artifacts/`) while cleaning remote `processing/`.
+
+### Step-by-step setup
+
+1. **Install `rclone`:**
+   - Windows:
+     ```powershell
+     winget install Rclone.Rclone
+     ```
+   - Linux: install via your package manager or `https://rclone.org/install/`.
+2. **Run one-time `rclone` authorization:**
+   ```powershell
+   .\rcdaemon.exe --env .\.env rclone-setup
+   ```
+   Follow `rclone`'s prompts to create a remote named `gdrive` (for Google Drive, provide your Google Cloud OAuth `client_id` and `client_secret`, or configure any other `rclone` remote type) and sign in. `rcdaemon` will automatically create/verify `RemoteControlMessaging/<COMPUTER_NAME>/{inbox,processing,completed,archive,scratchpad,artifacts}` on the remote and print the exact `RCLONE_BIN` path.
+3. **Enable `rclone` sync in `.env`:**
+   ```dotenv
+   RCLONE_ENABLED=true
+   RCLONE_BIN=<printed-full-path-to-rclone.exe>
+   RCLONE_CONFIG_FILE=rclone.conf
+   RCLONE_REMOTE=gdrive:RemoteControlMessaging
    ```
 4. **Restart the service** (Administrator PowerShell on Windows):
    ```powershell
