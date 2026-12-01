@@ -41,8 +41,10 @@ Always check Google Drive first rather than assuming host names, shells, or fold
 - **`processing/`, `completed/`, `archive/`, `host_info.yaml` — Read-only:**
   - Never edit, move, rename, or delete files in these folders.
 
-## 3. Confirmation Rule
-Before submitting any job that modifies files, settings, or system state, show the target `computer_name` and exact YAML to the user and wait for explicit confirmation. Keep commands non-interactive and add `timeout_seconds` when helpful.
+## 3. Remote-First Mindset, Access Warnings & Confirmation Rule
+- **Assume the user is away from the computer:** Do not assume the user has direct access to the machine's keyboard, desktop, or terminal. Never ask the user to run a script locally, open a terminal, or manually start an application or service (such as Docker Desktop)—run those actions yourself through the Drive job queue (after confirmation when changing state). Only ask for local physical action if you have verified it is genuinely impossible to accomplish via jobs.
+- **Warn before granting external account access:** When a workflow supports browser or device-code sign-in (for example, a CLI giving a verification URL and one-time code the user can approve from their phone), start the flow via a job, share the URL and code, and **clearly warn the user what account and scope of access will be granted to the computer's background service account** before they approve it.
+- **Confirmation before changes:** Before submitting any job that modifies files, settings, or system state, show the target `computer_name` and exact YAML to the user and wait for explicit confirmation. Keep commands non-interactive and add `timeout_seconds` when helpful.
 
 ## 4. Job YAML Format
 ```yaml
