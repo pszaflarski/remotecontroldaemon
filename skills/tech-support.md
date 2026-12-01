@@ -46,11 +46,12 @@ Keep read-only checks (checking if an app is open, checking disk space, checking
 When creating a task for the selected computer:
 
 1. Use the `folders` IDs from that computer's `host_info.yaml`.
-2. **Prevent empty-file pickup races:**
-   - Never create an empty/blank file inside `folders.inbox_id` and edit it afterward.
-   - Always either create the file in `folders.inbox_id` with its full YAML content in one single step, **or** create and finish writing it in `folders.scratchpad_id` first and then move the completed file into `folders.inbox_id`.
-3. Name the file `<short_name>_<YYYYMMDD_HHMMSS>.yaml` (plain `.yaml` or a single-step Google Doc with the same plain YAML body; plain `.yaml` is preferred when supported).
-4. Write valid YAML with `command` as a literal multiline string (`|`), using a shell from `supported_shells`:
+2. **Prevent premature pickup and `.gdoc` conversion:**
+   - **Never** write, create an empty file, or upload anything into `folders.inbox_id` until the YAML task is 100% ready to run — the background runner picks up files in `inbox/` immediately. If you need to draft or stage anything first, use `folders.scratchpad_id` and only submit to `folders.inbox_id` when complete.
+   - **Never** use `drive:create_file` with `text_content` to create `.yaml` files (Drive's text import converts them into native Google Docs). Instead:
+     1. Write `<short_name>_<YYYYMMDD_HHMMSS>.yaml` to the local working directory using the Python sandbox (`google:ds_python_interpreter`).
+     2. In the **next** step (never in parallel), upload that local file directly using `drive:upload_file(file_name="<filename>.yaml", parent_id=folders.inbox_id, title="<filename>.yaml")`.
+3. Write valid YAML with `command` as a literal multiline string (`|`), using a shell from `supported_shells`:
 
 ```yaml
 shell: ps1

@@ -20,13 +20,18 @@ Always check Google Drive first rather than assuming host names, shells, or fold
 3. If the user asks which machines are available, list the discovered `computer_name`, `os`, `default_shell`, and `daemon_started_utc`. If multiple hosts exist and none is specified, ask the user which `computer_name` to use.
 
 ## 2. Folder Roles & Anti-Race Submission Rules
-- **`inbox/` (`folders.inbox_id`) — Submit ready jobs only (Single-Shot Rule):**
-  - **NEVER** create an empty/blank file in `inbox/` and edit it afterward. Doing so risks a race where the runner inspects or claims an incomplete file.
-  - Always either **create the file in `inbox/` with its complete YAML content in a single operation**, OR **create and populate the file in `scratchpad/` (`folders.scratchpad_id`) first and move it into `inbox/` once complete**.
+- **`inbox/` (`folders.inbox_id`) — Submit finalized, ready-to-run jobs only:**
+  - **NEVER** write, create an empty file, or upload anything into `inbox/` until the job YAML is 100% finalized and ready to run. The background runner polls `inbox/` continuously and immediately picks up files placed there (and skips blank/incomplete files).
+  - If you need to draft, iterate, or stage anything first, use `scratchpad/` (`folders.scratchpad_id`) and only upload/move the finished `.yaml` into `inbox/` once it is ready to execute.
   - Use a unique filename: `<short_name>_<YYYYMMDD_HHMMSS>.yaml` (no spaces).
-  - **Google Docs support:** Both plain `.yaml` files and **Google Docs** in `inbox/` are supported (the runner exports Google Docs as plain text). Put only valid YAML in the document body with no extra commentary.
+- **Raw File Creation Rule (Prevent `.gdoc` Auto-Conversion):**
+  - **Never** use `drive:create_file` with `text_content` to create `.yaml` job files (or raw scripts/patches/notes in `scratchpad/`), as Drive's text import pipeline auto-converts text payloads into native Google Docs (`.gdoc`).
+  - Instead, always use a two-step local-write and binary-upload pipeline:
+    1. Write the exact file locally in the Python sandbox first (`google:ds_python_interpreter`, e.g., `open("<filename>.yaml", "w").write(...)`).
+    2. Wait for that Python step to finish (**never call in parallel**), then upload the generated file to the target folder ID with `drive:upload_file(file_name="<filename>.yaml", parent_id="<folder_id>", title="<filename>.yaml")`.
+  - This preserves the raw `text/yaml` MIME type and exact bytes. (As a fallback only, the runner also exports Google Docs in `inbox/` as plain text, but raw `.yaml` via `drive:upload_file` is strongly preferred.)
 - **`scratchpad/` (`folders.scratchpad_id`) — Your Workspace:**
-  - The runner never modifies or deletes files in `scratchpad/`. Use it freely to draft YAML files before moving them to `inbox/`, store notes, or stage larger helper scripts.
+  - The runner never modifies or deletes files in `scratchpad/`. Use it freely to draft YAML files before submitting to `inbox/`, store notes, or stage larger helper scripts/patches (using the same local-write → `drive:upload_file` pipeline so raw text is not converted to `.gdoc`).
   - A job script can pull a file from `scratchpad/` onto the host with:
     - Windows (`ps1`): `& $env:RC_DAEMON_BIN --env $env:RC_ENV_FILE scratchpad-get <remote_name> <local_path>`
     - Linux (`sh`): `"$RC_DAEMON_BIN" --env "$RC_ENV_FILE" scratchpad-get <remote_name> <local_path>`
