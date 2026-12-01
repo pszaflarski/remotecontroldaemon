@@ -162,12 +162,43 @@ Set up the **base skill** first in the consumer Gemini app (`gemini.google.com`)
 
 Because `rcdaemon` executes commands from `inbox/` (as `LocalSystem` / `root` when installed as a service):
 1. **Restrict permissions** on your Google Drive folder, local `messaging/` directory (especially `inbox/`), `.env`, and OAuth credential/token files so only you can create or modify jobs.
-2. **Write atomically** when dropping local jobs into `inbox/`: write to `job.yaml.tmp` first, then rename to `job.yaml` so the daemon never reads a partial file.
-3. **Audit `completed/` and `archive/`**: every job preserves the original YAML in `archive/`, plus the generated script, metadata YAML, and full stdout/stderr log ending with `{script} ended successfully` or `{script} failed` in `completed/`.
+2. **Use least privilege when admin access isn't needed:** If your workflows don't require `LocalSystem` / `root`, run `rcdaemon` interactively (`rcdaemon run`) or as a user-level logon task / unprivileged `systemd --user` service under a standard account instead.
+3. **Write atomically** when dropping local jobs into `inbox/`: write to `job.yaml.tmp` first, then rename to `job.yaml` so the daemon never reads a partial file.
+4. **Audit `completed/` and `archive/`**: every job preserves the original YAML in `archive/`, plus the generated script, metadata YAML, and full stdout/stderr log ending with `{script} ended successfully` or `{script} failed` in `completed/`.
 
 ---
 
 ## Reference & Advanced Details
+
+### Architecture Overview
+
+```mermaid
+flowchart LR
+    Agent["Gemini App (Phone / Voice / Web)"]
+    subgraph Drive["Google Drive (RemoteControlMessaging / Host)"]
+        HostInfo["host_info.yaml"]
+        Inbox["inbox/ (raw .yaml jobs)"]
+        Scratch["scratchpad/ (notes & staged scripts)"]
+        Proc["processing/ (live 60s log slices)"]
+        Done["completed/ (logs & metadata)"]
+        Art["artifacts/ (diffs, reports, screenshots)"]
+        Arch["archive/ (claimed job inputs)"]
+    end
+    Daemon["rcdaemon (Windows / Linux Home PC)"]
+
+    Agent -- "1. Discover host & folders" --> HostInfo
+    Agent -- "2. Upload finalized .yaml" --> Inbox
+    Agent <-- "Drafts & project notes" --> Scratch
+    Daemon -- "Poll & claim (outbound only)" --> Inbox
+    Daemon -- "Move claimed job" --> Arch
+    Daemon -- "Stream log slices" --> Proc
+    Daemon -- "Upload final logs & metadata" --> Done
+    Daemon -- "Upload RC_ARTIFACTS_DIR" --> Art
+    Daemon -. "scratchpad-get" .-> Scratch
+    Daemon -- "Publish on startup" --> HostInfo
+    Agent -- "3. Read results & deliverables" --> Done
+    Agent -- "Inspect deliverables" --> Art
+```
 
 ### Folder Lifecycle & Directional Sync Rule
 
@@ -258,3 +289,7 @@ $env:GOOS = "linux"
 $env:GOARCH = "amd64"
 go build -o rcdaemon-linux ./cmd/rcdaemon
 ```
+
+## License
+
+Licensed under the [MIT License](LICENSE).
