@@ -175,29 +175,13 @@ Because `rcdaemon` executes commands from `inbox/` (as `LocalSystem` / `root` wh
 ```mermaid
 flowchart LR
     Agent["Gemini App (Phone / Voice / Web)"]
-    subgraph Drive["Google Drive (RemoteControlMessaging / Host)"]
-        HostInfo["host_info.yaml"]
-        Inbox["inbox/ (raw .yaml jobs)"]
-        Scratch["scratchpad/ (notes & staged scripts)"]
-        Proc["processing/ (live 60s log slices)"]
-        Done["completed/ (logs & metadata)"]
-        Art["artifacts/ (diffs, reports, screenshots)"]
-        Arch["archive/ (claimed job inputs)"]
-    end
-    Daemon["rcdaemon (Windows / Linux Home PC)"]
+    Drive["Google Drive (Job Queue & Artifacts)"]
+    PC["Home PC (rcdaemon)"]
 
-    Agent -- "1. Discover host & folders" --> HostInfo
-    Agent -- "2. Upload finalized .yaml" --> Inbox
-    Agent <-- "Drafts & project notes" --> Scratch
-    Daemon -- "Poll & claim (outbound only)" --> Inbox
-    Daemon -- "Move claimed job" --> Arch
-    Daemon -- "Stream log slices" --> Proc
-    Daemon -- "Upload final logs & metadata" --> Done
-    Daemon -- "Upload RC_ARTIFACTS_DIR" --> Art
-    Daemon -. "scratchpad-get" .-> Scratch
-    Daemon -- "Publish on startup" --> HostInfo
-    Agent -- "3. Read results & deliverables" --> Done
-    Agent -- "Inspect deliverables" --> Art
+    Agent -- "1. Upload .yaml job" --> Drive
+    Drive -- "2. Sync / poll inbox (outbound only)" --> PC
+    PC -- "3. Upload logs & artifacts" --> Drive
+    Drive -- "4. Read results & reply" --> Agent
 ```
 
 ### Folder Lifecycle & Directional Sync Rule
