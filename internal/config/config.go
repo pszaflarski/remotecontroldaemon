@@ -26,6 +26,7 @@ type Config struct {
 	ArtifactsDir          string
 	ScriptType            string
 	ShellPath             string
+	DefaultRunAsUser      string
 	PollInterval          time.Duration
 	LogRotationInterval   time.Duration
 	LogFlushInterval      time.Duration
@@ -79,9 +80,10 @@ func Load(envPath string) (*Config, error) {
 	cfg := &Config{
 		EnvFilePath:  resolvedEnvPath,
 		BaseDir:      baseDir,
-		ComputerName: get("COMPUTER_NAME", ""),
-		ScriptType:   strings.ToLower(get("SCRIPT_TYPE", "auto")),
-		ShellPath:    get("SHELL_PATH", ""),
+		ComputerName:     get("COMPUTER_NAME", ""),
+		ScriptType:       strings.ToLower(get("SCRIPT_TYPE", "auto")),
+		ShellPath:        get("SHELL_PATH", ""),
+		DefaultRunAsUser: get("DEFAULT_RUN_AS_USER", ""),
 	}
 
 	if cfg.ComputerName == "" || strings.EqualFold(cfg.ComputerName, "auto") {

@@ -262,3 +262,28 @@ func TestLoadComputerName(t *testing.T) {
 		t.Fatalf("expected non-empty lowercased hostname, got %q", cfgAuto.ComputerName)
 	}
 }
+
+func TestLoadDefaultRunAsUser(t *testing.T) {
+	tmp := t.TempDir()
+	envPath := filepath.Join(tmp, ".env")
+	if err := os.WriteFile(envPath, []byte("DEFAULT_RUN_AS_USER=BOSGAME\\peter\n"), 0o600); err != nil {
+		t.Fatalf("write env: %v", err)
+	}
+
+	cfg, err := Load(envPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.DefaultRunAsUser != `BOSGAME\peter` {
+		t.Fatalf("DefaultRunAsUser = %q, want %q", cfg.DefaultRunAsUser, `BOSGAME\peter`)
+	}
+
+	t.Setenv("DEFAULT_RUN_AS_USER", `BOSGAME\alice`)
+	cfgOverride, err := Load(envPath)
+	if err != nil {
+		t.Fatalf("Load with OS override: %v", err)
+	}
+	if cfgOverride.DefaultRunAsUser != `BOSGAME\alice` {
+		t.Fatalf("DefaultRunAsUser = %q, want %q", cfgOverride.DefaultRunAsUser, `BOSGAME\alice`)
+	}
+}

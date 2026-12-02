@@ -20,21 +20,24 @@ type InputYAML struct {
 	Shell          string `yaml:"shell,omitempty"`
 	WorkingDir     string `yaml:"working_dir,omitempty"`
 	TimeoutSeconds int    `yaml:"timeout_seconds,omitempty"`
+	RunAsUser      string `yaml:"run_as_user,omitempty"`
 }
 
 // ProcessingYAML represents the metadata file created in processing/ (and moved to completed/).
 type ProcessingYAML struct {
-	InputFileName   string `yaml:"input file name"`
-	CommandScript   string `yaml:"command script"`
-	JobID           string `yaml:"job_id"`
-	Shell           string `yaml:"shell"`
-	Status          string `yaml:"status"`
-	PID             int    `yaml:"pid,omitempty"`
-	StartedUTC      string `yaml:"started_utc"`
-	FinishedUTC     string `yaml:"finished_utc,omitempty"`
-	Duration        string `yaml:"duration,omitempty"`
-	ExitCode        *int   `yaml:"exit_code,omitempty"`
-	ArchivedInput   string `yaml:"archived_input,omitempty"`
+	InputFileName   string   `yaml:"input file name"`
+	CommandScript   string   `yaml:"command script"`
+	JobID           string   `yaml:"job_id"`
+	Shell           string   `yaml:"shell"`
+	RunAsUser       string   `yaml:"run_as_user,omitempty"`
+	RunAsMode       string   `yaml:"run_as_mode,omitempty"`
+	Status          string   `yaml:"status"`
+	PID             int      `yaml:"pid,omitempty"`
+	StartedUTC      string   `yaml:"started_utc"`
+	FinishedUTC     string   `yaml:"finished_utc,omitempty"`
+	Duration        string   `yaml:"duration,omitempty"`
+	ExitCode        *int     `yaml:"exit_code,omitempty"`
+	ArchivedInput   string   `yaml:"archived_input,omitempty"`
 	ConsolidatedLog string   `yaml:"consolidated_log,omitempty"`
 	LogPartsCount   int      `yaml:"log_parts_count,omitempty"`
 	Artifacts       []string `yaml:"artifacts,omitempty"`

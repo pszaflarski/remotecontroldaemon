@@ -56,9 +56,9 @@ func GenerateScript(scriptPath, scriptType, command, workingDir, shellPathOverri
 	return nil
 }
 
-// BuildExecCommand creates an *exec.Cmd configured to run scriptPath using the
-// appropriate shell for scriptType.
-func BuildExecCommand(ctx context.Context, scriptPath, scriptType, shellPathOverride string) (*exec.Cmd, error) {
+// ResolveShellCommand resolves the executable and argument list for running
+// scriptPath with scriptType without constructing a full *exec.Cmd.
+func ResolveShellCommand(scriptPath, scriptType, shellPathOverride string) (string, []string, error) {
 	shell := strings.TrimSpace(shellPathOverride)
 
 	switch scriptType {
@@ -70,23 +70,19 @@ func BuildExecCommand(ctx context.Context, scriptPath, scriptType, shellPathOver
 				shell = "powershell.exe"
 			}
 		}
-		cmd := exec.CommandContext(ctx, shell,
+		return shell, []string{
 			"-NoLogo",
 			"-NoProfile",
 			"-NonInteractive",
 			"-ExecutionPolicy", "Bypass",
 			"-File", scriptPath,
-		)
-		configureCmd(cmd)
-		return cmd, nil
+		}, nil
 
 	case "bat":
 		if shell == "" {
 			shell = "cmd.exe"
 		}
-		cmd := exec.CommandContext(ctx, shell, "/d", "/c", scriptPath)
-		configureCmd(cmd)
-		return cmd, nil
+		return shell, []string{"/d", "/c", scriptPath}, nil
 
 	case "sh":
 		if shell == "" {
@@ -96,13 +92,23 @@ func BuildExecCommand(ctx context.Context, scriptPath, scriptType, shellPathOver
 				shell = "/bin/sh"
 			}
 		}
-		cmd := exec.CommandContext(ctx, shell, scriptPath)
-		configureCmd(cmd)
-		return cmd, nil
+		return shell, []string{scriptPath}, nil
 
 	default:
-		return nil, fmt.Errorf("unsupported script type %q", scriptType)
+		return "", nil, fmt.Errorf("unsupported script type %q", scriptType)
 	}
+}
+
+// BuildExecCommand creates an *exec.Cmd configured to run scriptPath using the
+// appropriate shell for scriptType.
+func BuildExecCommand(ctx context.Context, scriptPath, scriptType, shellPathOverride string) (*exec.Cmd, error) {
+	shell, args, err := ResolveShellCommand(scriptPath, scriptType, shellPathOverride)
+	if err != nil {
+		return nil, err
+	}
+	cmd := exec.CommandContext(ctx, shell, args...)
+	configureCmd(cmd)
+	return cmd, nil
 }
 
 func buildPS1Script(command, workingDir string) string {

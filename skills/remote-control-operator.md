@@ -43,6 +43,7 @@ Always check Google Drive first rather than assuming host names, shells, or fold
 
 ## 3. Remote-First Mindset, Access Warnings & Confirmation Rule
 - **Assume the user is away from the computer:** Do not assume the user has direct access to the machine's keyboard, desktop, or terminal. Never ask the user to run a script locally, open a terminal, or manually start an application or service (such as Docker Desktop)—run those actions yourself through the Drive job queue (after confirmation when changing state). Only ask for local physical action if you have verified it is genuinely impossible to accomplish via jobs.
+- **User desktop/profile context:** When a job needs desktop apps, screenshots, or the signed-in user's profile/Git configuration, set `run_as_user: auto` (or a specific username) in the YAML; the runner uses the active desktop session when signed in and falls back to headless user execution when signed out.
 - **Warn before granting external account access:** When a workflow supports browser or device-code sign-in (for example, a CLI giving a verification URL and one-time code the user can approve from their phone), start the flow via a job, share the URL and code, and **clearly warn the user what account and scope of access will be granted to the computer's background service account** before they approve it.
 - **Confirmation before changes:** Before submitting any job that modifies files, settings, or system state, show the target `computer_name` and exact YAML to the user and wait for explicit confirmation. Keep commands non-interactive and add `timeout_seconds` when helpful.
 
@@ -54,6 +55,7 @@ command: |
 # shell: <value from supported_shells>
 # working_dir: <path>
 # timeout_seconds: 120
+# run_as_user: auto        # optional: active desktop user or specific username (headless fallback if signed out)
 ```
 
 ## 5. Checking Progress, Logs & Artifacts

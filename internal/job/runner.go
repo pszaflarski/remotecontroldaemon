@@ -142,6 +142,49 @@ func (r *Runner) ExecuteClaimedFile(ctx context.Context, jobID, originalFileName
 	}
 	defer jobCancel()
 
+	if runAsTarget := strings.TrimSpace(input.RunAsUser); runAsTarget != "" {
+		res := executeRunAsUser(jobCtx, runAsOptions{
+			JobID:       jobID,
+			TargetUser:  runAsTarget,
+			DefaultUser: r.cfg.DefaultRunAsUser,
+			ScriptPath:  scriptPath,
+			ScriptType:  scriptType,
+			ShellPath:   r.cfg.ShellPath,
+			Cfg:         r.cfg,
+			LogWriter:   logWriter,
+			OnPID: func(pid int) {
+				meta.PID = pid
+				if err := WriteYAMLAtomic(procYAMLPath, &meta); err != nil {
+					r.logger.Printf("job %s: failed updating PID in processing YAML: %v", jobID, err)
+				}
+			},
+		})
+		if res.ResolvedUser != "" {
+			meta.RunAsUser = res.ResolvedUser
+		}
+		if res.Mode != "" {
+			meta.RunAsMode = res.Mode
+		}
+		if !res.UseCurrentProcess {
+			if res.Cleanup != nil {
+				defer res.Cleanup()
+			}
+			runErr := res.Err
+			if runErr != nil && errors.Is(jobCtx.Err(), context.DeadlineExceeded) {
+				runErr = fmt.Errorf("job timed out after %s (%w)", timeout, runErr)
+			}
+			if res.ExitCode < 0 && runErr != nil {
+				logWriter.WriteLine("ERR", runErr.Error())
+			}
+			partsCount, finishErr := logWriter.Finish(scriptName, res.ExitCode, time.Since(started), runErr)
+			if finishErr != nil {
+				r.logger.Printf("job %s: error finalizing log writer: %v", jobID, finishErr)
+			}
+			r.finishAndMove(&meta, procYAMLPath, scriptPath, res.ArtifactsDir, started, res.ExitCode, partsCount, runErr)
+			return
+		}
+	}
+
 	// Use context.Background() on exec.Command so termination goes through killProcessTree.
 	cmd, err := BuildExecCommand(context.Background(), scriptPath, scriptType, r.cfg.ShellPath)
 	if err != nil {
@@ -574,21 +617,7 @@ func writeStringAtomic(path, content string) error {
 }
 
 func buildJobEnv(jobID, jobArtifactsDir string, cfg *config.Config) []string {
-	env := os.Environ()
-	env = append(env,
-		"RC_JOB_ID="+jobID,
-		"RC_ARTIFACTS_DIR="+jobArtifactsDir,
-	)
-	if cfg.ComputerName != "" {
-		env = append(env, "RC_COMPUTER_NAME="+cfg.ComputerName)
-	}
-	if exePath, err := os.Executable(); err == nil && exePath != "" {
-		env = append(env, "RC_DAEMON_BIN="+exePath)
-	}
-	if cfg.EnvFilePath != "" {
-		env = append(env, "RC_ENV_FILE="+cfg.EnvFilePath)
-	}
-	return env
+	return mergeEnv(os.Environ(), buildJobEnvMap(jobID, jobArtifactsDir, cfg), defaultNonInteractiveEnv(), envCaseInsensitive())
 }
 
 func (r *Runner) collectArtifacts(jobID, jobArtifactsDir string) ([]string, []string) {

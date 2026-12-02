@@ -205,9 +205,10 @@ messaging/
 ```yaml
 command: "echo Hello World"
 # Optional per-job overrides:
-# shell: bat             # ps1 | bat | sh (defaults to SCRIPT_TYPE in .env)
-# working_dir: C:\Temp   # working directory for the script
-# timeout_seconds: 300   # overrides DEFAULT_JOB_TIMEOUT
+# shell: bat               # ps1 | bat | sh (defaults to SCRIPT_TYPE in .env)
+# working_dir: C:\Temp     # working directory for the script
+# timeout_seconds: 300     # overrides DEFAULT_JOB_TIMEOUT
+# run_as_user: auto        # optional: active desktop user or explicit user (headless fallback if signed out / UID switch on Linux)
 ```
 
 ### Environment Variables Injected Into Every Job
@@ -244,6 +245,7 @@ Copy `.env.example` to `.env` (or pass `--env /path/to/.env`). Relative paths su
 | `MESSAGING_DIR` | `messaging` | Root directory containing `inbox`, `processing`, `completed`, `archive`, `artifacts` |
 | `SCRIPT_TYPE` | `auto` | `auto` (`ps1` on Windows, `sh` on Linux/macOS), `ps1`, `bat`, or `sh` |
 | `SHELL_PATH` | *(empty)* | Optional explicit shell executable (`pwsh`, `powershell.exe`, `cmd.exe`, `/bin/bash`, `/bin/sh`) |
+| `DEFAULT_RUN_AS_USER` | *(empty)* | Default user account for `run_as_user: auto` when headless (`DOMAIN\username` on Windows, `username` on Linux) |
 | `POLL_INTERVAL` | `1s` | How frequently `inbox/` is scanned |
 | `LOG_ROTATION_INTERVAL` | `60s` | Time slice per `{UTC}_output_part{n}.log` file |
 | `LOG_FLUSH_INTERVAL` | `5s` | How frequently buffered output is flushed to disk |
