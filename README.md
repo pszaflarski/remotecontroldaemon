@@ -211,6 +211,8 @@ command: "echo Hello World"
 # run_as_user: auto        # optional: active desktop user or explicit user (headless fallback if signed out / UID switch on Linux)
 ```
 
+*(When running as a Windows `LocalSystem` service, `run_as_user: auto` uses the active console/desktop session if someone is signed in and falls back to `DEFAULT_RUN_AS_USER` via headless `S4U` when no interactive session is active.)*
+
 ### Environment Variables Injected Into Every Job
 - `RC_JOB_ID`: Job UTC ID (`YYYYMMDDTHHMMSSZ`)
 - `RC_ARTIFACTS_DIR`: Per-job staging directory; any files written here are collected into `artifacts/` (and uploaded to remote `artifacts/`) and listed under `artifacts:` in `{UTC}_input.yaml`

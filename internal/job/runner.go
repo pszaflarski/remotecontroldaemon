@@ -143,7 +143,7 @@ func (r *Runner) ExecuteClaimedFile(ctx context.Context, jobID, originalFileName
 	defer jobCancel()
 
 	if runAsTarget := strings.TrimSpace(input.RunAsUser); runAsTarget != "" {
-		res := executeRunAsUser(jobCtx, runAsOptions{
+		res := safeExecuteRunAsUser(jobCtx, runAsOptions{
 			JobID:       jobID,
 			TargetUser:  runAsTarget,
 			DefaultUser: r.cfg.DefaultRunAsUser,

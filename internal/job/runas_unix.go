@@ -23,14 +23,14 @@ func executeRunAsUser(ctx context.Context, opts runAsOptions) runAsResult {
 	}
 
 	if cur, err := user.Current(); err == nil {
-		if strings.EqualFold(target, "auto") && !isSystemAccount(cur.Username) {
+		if strings.EqualFold(target, "auto") && !isSystemUser(cur) {
 			return runAsResult{
 				ResolvedUser:      cur.Username,
 				Mode:              "current",
 				UseCurrentProcess: true,
 			}
 		}
-		if normalizeUserMatch(target, cur.Username) {
+		if !isSystemUser(cur) && normalizeUserMatch(target, cur.Username) {
 			return runAsResult{
 				ResolvedUser:      cur.Username,
 				Mode:              "current",

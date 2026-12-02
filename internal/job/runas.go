@@ -1,8 +1,10 @@
 package job
 
 import (
+	"context"
 	"fmt"
 	"os"
+	"os/user"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -66,18 +68,47 @@ func normalizeUserMatch(target, candidate string) bool {
 	return false
 }
 
-// isSystemAccount reports whether username refers to Windows SYSTEM or Unix root.
+// isSystemAccount reports whether username refers to a Windows built-in/machine
+// service account (SYSTEM, NT AUTHORITY\SYSTEM, DOMAIN\HOST$) or Unix root.
 func isSystemAccount(username string) bool {
 	u := strings.ToLower(strings.TrimSpace(username))
 	if u == "" {
 		return false
 	}
 	switch u {
-	case "system", `nt authority\system`, "localsystem", "root":
+	case "system", `nt authority\system`, "localsystem", "localservice", "networkservice", "root":
 		return true
 	default:
-		return strings.HasSuffix(u, `\system`)
+		return strings.HasSuffix(u, `\system`) ||
+			strings.HasSuffix(u, `\localservice`) ||
+			strings.HasSuffix(u, `\networkservice`) ||
+			strings.HasSuffix(u, "$")
 	}
+}
+
+// isSystemUser reports whether u is a built-in service/machine/root account,
+// checking Windows service SIDs and Unix UID 0 in addition to username patterns.
+func isSystemUser(u *user.User) bool {
+	if u == nil {
+		return false
+	}
+	switch strings.ToUpper(strings.TrimSpace(u.Uid)) {
+	case "0", "S-1-5-18", "S-1-5-19", "S-1-5-20":
+		return true
+	}
+	return isSystemAccount(u.Username)
+}
+
+func safeExecuteRunAsUser(ctx context.Context, opts runAsOptions) (res runAsResult) {
+	defer func() {
+		if r := recover(); r != nil {
+			res = runAsResult{
+				ExitCode: -1,
+				Err:      fmt.Errorf("run_as_user panic: %v", r),
+			}
+		}
+	}()
+	return executeRunAsUser(ctx, opts)
 }
 
 func defaultNonInteractiveEnv() map[string]string {

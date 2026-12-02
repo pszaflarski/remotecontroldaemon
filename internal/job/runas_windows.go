@@ -12,11 +12,13 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf16"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -48,14 +50,14 @@ func executeRunAsUser(ctx context.Context, opts runAsOptions) runAsResult {
 	}
 
 	if cur, err := user.Current(); err == nil {
-		if strings.EqualFold(target, "auto") && !isSystemAccount(cur.Username) {
+		if strings.EqualFold(target, "auto") && !isSystemUser(cur) {
 			return runAsResult{
 				ResolvedUser:      cur.Username,
 				Mode:              "current",
 				UseCurrentProcess: true,
 			}
 		}
-		if normalizeUserMatch(target, cur.Username) {
+		if !isSystemUser(cur) && normalizeUserMatch(target, cur.Username) {
 			return runAsResult{
 				ResolvedUser:      cur.Username,
 				Mode:              "current",
@@ -192,7 +194,7 @@ func prepareRunAsDir(jobID, targetAccount string) (string, string, error) {
 	return privDir, artifactsDir, nil
 }
 
-func runInteractiveSession(ctx context.Context, opts runAsOptions, sess wtsSessionCandidate) runAsResult {
+func runInteractiveSession(ctx context.Context, opts runAsOptions, sess wtsSessionCandidate) (res runAsResult) {
 	var userToken windows.Token
 	if err := windows.WTSQueryUserToken(sess.SessionID, &userToken); err != nil {
 		return runAsResult{
@@ -214,6 +216,11 @@ func runInteractiveSession(ctx context.Context, opts runAsOptions, sess wtsSessi
 		}
 	}
 	cleanup := func() { _ = os.RemoveAll(privDir) }
+	defer func() {
+		if res.Cleanup == nil {
+			cleanup()
+		}
+	}()
 
 	jobScriptPath := filepath.Join(privDir, "job."+opts.ScriptType)
 	if err := copyFileWithPerm(opts.ScriptPath, jobScriptPath, 0o700); err != nil {
@@ -325,10 +332,25 @@ func runInteractiveSession(ctx context.Context, opts runAsOptions, sess wtsSessi
 		}
 	}
 
+	nulHandle, nulErr := windows.CreateFile(
+		windows.StringToUTF16Ptr("NUL"),
+		windows.GENERIC_READ,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE,
+		sa,
+		windows.OPEN_EXISTING,
+		windows.FILE_ATTRIBUTE_NORMAL,
+		0,
+	)
+	var stdIn windows.Handle
+	if nulErr == nil {
+		stdIn = nulHandle
+	}
+
 	si := windows.StartupInfo{
 		Cb:        uint32(unsafe.Sizeof(windows.StartupInfo{})),
 		Desktop:   windows.StringToUTF16Ptr(`winsta0\default`),
 		Flags:     windows.STARTF_USESTDHANDLES,
+		StdInput:  stdIn,
 		StdOutput: stdoutW,
 		StdErr:    stderrW,
 	}
@@ -350,6 +372,9 @@ func runInteractiveSession(ctx context.Context, opts runAsOptions, sess wtsSessi
 	)
 	_ = windows.CloseHandle(stdoutW)
 	_ = windows.CloseHandle(stderrW)
+	if nulErr == nil {
+		_ = windows.CloseHandle(nulHandle)
+	}
 	if createErr != nil {
 		_ = windows.CloseHandle(stdoutR)
 		_ = windows.CloseHandle(stderrR)
@@ -433,7 +458,7 @@ func runInteractiveSession(ctx context.Context, opts runAsOptions, sess wtsSessi
 	}
 }
 
-func runS4UTask(ctx context.Context, opts runAsOptions, requestedUser string) runAsResult {
+func runS4UTask(ctx context.Context, opts runAsOptions, requestedUser string) (res runAsResult) {
 	resolvedUser := strings.TrimSpace(requestedUser)
 	if strings.EqualFold(resolvedUser, "auto") {
 		resolvedUser = strings.TrimSpace(opts.DefaultUser)
@@ -457,6 +482,11 @@ func runS4UTask(ctx context.Context, opts runAsOptions, requestedUser string) ru
 		}
 	}
 	cleanup := func() { _ = os.RemoveAll(privDir) }
+	defer func() {
+		if res.Cleanup == nil {
+			cleanup()
+		}
+	}()
 
 	jobScriptPath := filepath.Join(privDir, "job."+opts.ScriptType)
 	if err := copyFileWithPerm(opts.ScriptPath, jobScriptPath, 0o700); err != nil {
@@ -800,22 +830,38 @@ func buildWindowsCommandLine(exe string, args []string) string {
 func encodeUTF16EnvBlock(env []string) (*uint16, error) {
 	filtered := make([]string, 0, len(env))
 	for _, e := range env {
-		if strings.IndexByte(e, 0) >= 0 {
+		if e == "" || strings.IndexByte(e, 0) >= 0 {
 			continue
 		}
 		filtered = append(filtered, e)
 	}
+	sort.Slice(filtered, func(i, j int) bool {
+		ki := filtered[i]
+		if idx := strings.IndexByte(ki, '='); idx > 0 {
+			ki = ki[:idx]
+		}
+		kj := filtered[j]
+		if idx := strings.IndexByte(kj, '='); idx > 0 {
+			kj = kj[:idx]
+		}
+		li := strings.ToLower(ki)
+		lj := strings.ToLower(kj)
+		if li != lj {
+			return li < lj
+		}
+		return filtered[i] < filtered[j]
+	})
 	if len(filtered) == 0 {
 		block := []uint16{0, 0}
 		return &block[0], nil
 	}
-	joined := strings.Join(filtered, "\x00") + "\x00\x00"
-	utf16Slice := windows.StringToUTF16(joined)
-	if len(utf16Slice) == 0 {
-		block := []uint16{0, 0}
-		return &block[0], nil
+	var block []uint16
+	for _, e := range filtered {
+		block = append(block, utf16.Encode([]rune(e))...)
+		block = append(block, 0)
 	}
-	return &utf16Slice[0], nil
+	block = append(block, 0)
+	return &block[0], nil
 }
 
 func killPIDTree(pid int) error {

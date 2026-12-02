@@ -40,6 +40,10 @@ func TestNormalizeUserMatchAndSystemAccount(t *testing.T) {
 		{"SYSTEM", true},
 		{`NT AUTHORITY\SYSTEM`, true},
 		{"LocalSystem", true},
+		{"LocalService", true},
+		{"NetworkService", true},
+		{`WORKGROUP\PFS-CA-NB123$`, true},
+		{`DOMAIN\SERVER$`, true},
 		{"root", true},
 		{`BOSGAME\peter`, false},
 		{"alice", false},
@@ -47,6 +51,23 @@ func TestNormalizeUserMatchAndSystemAccount(t *testing.T) {
 	for _, tc := range sysCases {
 		if got := isSystemAccount(tc.user); got != tc.want {
 			t.Errorf("isSystemAccount(%q) = %v, want %v", tc.user, got, tc.want)
+		}
+	}
+
+	userCases := []struct {
+		u    *user.User
+		want bool
+	}{
+		{&user.User{Uid: "S-1-5-18", Username: `WORKGROUP\PFS-CA-NB123$`}, true},
+		{&user.User{Uid: "S-1-5-19", Username: `NT AUTHORITY\LOCAL SERVICE`}, true},
+		{&user.User{Uid: "S-1-5-20", Username: `NT AUTHORITY\NETWORK SERVICE`}, true},
+		{&user.User{Uid: "0", Username: "root"}, true},
+		{&user.User{Uid: "S-1-5-21-123-456-789-1001", Username: `LYNXDEV\peter.szaflarski`}, false},
+		{&user.User{Uid: "1000", Username: "peter"}, false},
+	}
+	for _, tc := range userCases {
+		if got := isSystemUser(tc.u); got != tc.want {
+			t.Errorf("isSystemUser(%+v) = %v, want %v", tc.u, got, tc.want)
 		}
 	}
 }
