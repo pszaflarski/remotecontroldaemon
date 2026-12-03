@@ -22,6 +22,7 @@ import (
 
 	"remote-control-daemon/internal/config"
 	"remote-control-daemon/internal/daemon"
+	"remote-control-daemon/internal/job"
 )
 
 const (
@@ -70,6 +71,7 @@ type HostInfo struct {
 	Arch                string         `yaml:"arch"`
 	DefaultShell        string         `yaml:"default_shell"`
 	SupportedShells     []string       `yaml:"supported_shells"`
+	DefaultPersona      string         `yaml:"default_persona,omitempty"`
 	PollInterval        string         `yaml:"poll_interval"`
 	LogRotationInterval string         `yaml:"log_rotation_interval"`
 	MaxConcurrentJobs   int            `yaml:"max_concurrent_jobs"`
@@ -108,6 +110,9 @@ type Syncer struct {
 
 	blankMu   sync.Mutex
 	blankSeen map[string]string
+
+	stopHandlerMu sync.RWMutex
+	stopHandler   func(active bool)
 }
 
 // NewSyncer initializes an authenticated Syncer and resolves/creates the Drive
@@ -146,6 +151,30 @@ func NewSyncerWithAPI(ctx context.Context, cfg *config.Config, api driveAPI, log
 // FolderIDs returns the resolved Google Drive folder IDs.
 func (s *Syncer) FolderIDs() FolderIDs {
 	return s.folders
+}
+
+// SetStopHandler registers a callback invoked whenever pollOnce checks the remote STOP folder.
+func (s *Syncer) SetStopHandler(fn func(active bool)) {
+	s.stopHandlerMu.Lock()
+	s.stopHandler = fn
+	s.stopHandlerMu.Unlock()
+}
+
+func (s *Syncer) notifyStop(active bool) {
+	s.stopHandlerMu.RLock()
+	fn := s.stopHandler
+	s.stopHandlerMu.RUnlock()
+	if fn != nil {
+		fn(active)
+	}
+}
+
+func (s *Syncer) isRemoteStopped(ctx context.Context) (bool, error) {
+	found, err := s.api.FindFolders(ctx, s.folders.Host, "STOP")
+	if err != nil {
+		return false, err
+	}
+	return len(found) > 0, nil
 }
 
 // EnsureFolders resolves the root messaging folder (by ID or name), resolves/creates
@@ -241,6 +270,7 @@ func (s *Syncer) PublishHostInfo(ctx context.Context) error {
 		Arch:                runtime.GOARCH,
 		DefaultShell:        defaultShell,
 		SupportedShells:     supportedShells,
+		DefaultPersona:      s.cfg.DefaultPersona,
 		PollInterval:        s.cfg.GDrivePollInterval.String(),
 		LogRotationInterval: s.cfg.LogRotationInterval.String(),
 		MaxConcurrentJobs:   s.cfg.MaxConcurrentJobs,
@@ -301,6 +331,18 @@ func (s *Syncer) pollOnce(ctx context.Context, submit daemon.RemoteSubmitFunc) {
 	if ctx.Err() != nil {
 		return
 	}
+	stopped, err := s.isRemoteStopped(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			s.logger.Printf("gdrive STOP folder check error: %v", err)
+		}
+		return
+	}
+	s.notifyStop(stopped)
+	if stopped {
+		return
+	}
+
 	files, err := s.api.ListFiles(ctx, s.folders.Inbox)
 	if err != nil {
 		if ctx.Err() == nil {
@@ -360,6 +402,9 @@ func (s *Syncer) pollOnce(ctx context.Context, submit daemon.RemoteSubmitFunc) {
 			return data, nil
 		})
 		if err != nil {
+			if errors.Is(err, job.ErrEmergencyStop) {
+				return
+			}
 			s.logger.Printf("gdrive claim failed for %s (%s): %v", file.Name, file.ID, err)
 			continue
 		}

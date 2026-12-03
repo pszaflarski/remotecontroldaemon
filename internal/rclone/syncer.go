@@ -20,6 +20,7 @@ import (
 
 	"remote-control-daemon/internal/config"
 	"remote-control-daemon/internal/daemon"
+	"remote-control-daemon/internal/job"
 )
 
 type cmdRunner interface {
@@ -114,6 +115,8 @@ type Syncer struct {
 	tasks            chan func()
 	workerDone       chan struct{}
 	closeOnce        sync.Once
+	stopHandlerMu    sync.RWMutex
+	stopHandler      func(active bool)
 }
 
 // NewSyncer initializes an rclone Syncer, verifying the binary and config file and
@@ -180,6 +183,7 @@ type HostInfo struct {
 	Arch                string   `yaml:"arch"`
 	DefaultShell        string   `yaml:"default_shell"`
 	SupportedShells     []string `yaml:"supported_shells"`
+	DefaultPersona      string   `yaml:"default_persona,omitempty"`
 	PollInterval        string   `yaml:"poll_interval"`
 	LogRotationInterval string   `yaml:"log_rotation_interval"`
 	MaxConcurrentJobs   int      `yaml:"max_concurrent_jobs"`
@@ -205,6 +209,7 @@ func (s *Syncer) PublishHostInfo(ctx context.Context) error {
 		Arch:                runtime.GOARCH,
 		DefaultShell:        defaultShell,
 		SupportedShells:     supportedShells,
+		DefaultPersona:      s.cfg.DefaultPersona,
 		PollInterval:        s.cfg.RclonePollInterval.String(),
 		LogRotationInterval: s.cfg.LogRotationInterval.String(),
 		MaxConcurrentJobs:   s.cfg.MaxConcurrentJobs,
@@ -245,6 +250,36 @@ func (s *Syncer) HostRemote() string {
 	return s.hostRemote
 }
 
+// SetStopHandler registers a callback invoked whenever pollOnce checks the remote STOP folder.
+func (s *Syncer) SetStopHandler(fn func(active bool)) {
+	s.stopHandlerMu.Lock()
+	s.stopHandler = fn
+	s.stopHandlerMu.Unlock()
+}
+
+func (s *Syncer) notifyStop(active bool) {
+	s.stopHandlerMu.RLock()
+	fn := s.stopHandler
+	s.stopHandlerMu.RUnlock()
+	if fn != nil {
+		fn(active)
+	}
+}
+
+func (s *Syncer) isRemoteStopped(ctx context.Context) (bool, error) {
+	out, err := s.runner.Run(ctx, "lsf", "--dirs-only", "--max-depth", "1", s.hostRemote)
+	if err != nil {
+		return false, err
+	}
+	for _, entry := range parseLineList(out) {
+		name := strings.TrimRight(entry, "/")
+		if strings.EqualFold(name, "STOP") {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // EnsureFolders creates inbox, processing, completed, archive, scratchpad, and artifacts folders under RCLONE_REMOTE.
 func (s *Syncer) EnsureFolders(ctx context.Context) error {
 	for _, folder := range []string{s.inboxRemote, s.processingRemote, s.completedRemote, s.archiveRemote, s.scratchpadRemote, s.artifactsRemote} {
@@ -276,6 +311,18 @@ func (s *Syncer) Run(ctx context.Context, submit daemon.RemoteSubmitFunc) error 
 
 func (s *Syncer) pollOnce(ctx context.Context, submit daemon.RemoteSubmitFunc) {
 	if ctx.Err() != nil {
+		return
+	}
+
+	stopped, err := s.isRemoteStopped(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			s.logger.Printf("rclone STOP folder check error: %v", err)
+		}
+		return
+	}
+	s.notifyStop(stopped)
+	if stopped {
 		return
 	}
 
@@ -317,6 +364,9 @@ func (s *Syncer) pollOnce(ctx context.Context, submit daemon.RemoteSubmitFunc) {
 			return data, nil
 		})
 		if err != nil {
+			if errors.Is(err, job.ErrEmergencyStop) {
+				return
+			}
 			s.logger.Printf("rclone claim failed for %s: %v", fileName, err)
 			continue
 		}

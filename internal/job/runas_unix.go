@@ -204,10 +204,19 @@ func executeRunAsUser(ctx context.Context, opts runAsOptions) runAsResult {
 	go func() {
 		select {
 		case <-ctx.Done():
+			cause := context.Cause(ctx)
 			watchErrMu.Lock()
-			watchErr = fmt.Errorf("job canceled or timed out: %w", ctx.Err())
+			if errors.Is(cause, ErrEmergencyStop) {
+				watchErr = fmt.Errorf("job halted: %w", ErrEmergencyStop)
+			} else {
+				watchErr = fmt.Errorf("job canceled or timed out: %w", ctx.Err())
+			}
 			watchErrMu.Unlock()
-			opts.LogWriter.WriteLine("INFO", "Terminating user process tree due to timeout or shutdown...")
+			if errors.Is(cause, ErrEmergencyStop) {
+				opts.LogWriter.WriteLine("INFO", "Terminating user process tree due to emergency STOP...")
+			} else {
+				opts.LogWriter.WriteLine("INFO", "Terminating user process tree due to timeout or shutdown...")
+			}
 			if kErr := killProcessTree(cmd); kErr != nil {
 				opts.LogWriter.WriteLine("ERR", fmt.Sprintf("kill process tree error: %v", kErr))
 			}

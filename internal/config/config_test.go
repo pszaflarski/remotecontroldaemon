@@ -287,3 +287,40 @@ func TestLoadDefaultRunAsUser(t *testing.T) {
 		t.Fatalf("DefaultRunAsUser = %q, want %q", cfgOverride.DefaultRunAsUser, `BOSGAME\alice`)
 	}
 }
+
+func TestLoadDefaultPersona(t *testing.T) {
+	tmp := t.TempDir()
+	envDefault := filepath.Join(tmp, "default.env")
+	if err := os.WriteFile(envDefault, []byte("COMPUTER_NAME=pc1\n"), 0o600); err != nil {
+		t.Fatalf("write env: %v", err)
+	}
+	cfgDefault, err := Load(envDefault)
+	if err != nil {
+		t.Fatalf("Load default: %v", err)
+	}
+	if cfgDefault.DefaultPersona != "auto" {
+		t.Fatalf("DefaultPersona = %q, want auto", cfgDefault.DefaultPersona)
+	}
+
+	for _, val := range []string{"auto", "tech-support", "coding-agent", "TECH-SUPPORT"} {
+		envPath := filepath.Join(tmp, val+".env")
+		if err := os.WriteFile(envPath, []byte("DEFAULT_PERSONA="+val+"\n"), 0o600); err != nil {
+			t.Fatalf("write env: %v", err)
+		}
+		cfg, err := Load(envPath)
+		if err != nil {
+			t.Fatalf("Load(%s): %v", val, err)
+		}
+		if cfg.DefaultPersona != strings.ToLower(val) {
+			t.Fatalf("DefaultPersona = %q, want %q", cfg.DefaultPersona, strings.ToLower(val))
+		}
+	}
+
+	envInvalid := filepath.Join(tmp, "invalid.env")
+	if err := os.WriteFile(envInvalid, []byte("DEFAULT_PERSONA=pirate\n"), 0o600); err != nil {
+		t.Fatalf("write env: %v", err)
+	}
+	if _, err := Load(envInvalid); err == nil {
+		t.Fatal("expected error for invalid DEFAULT_PERSONA")
+	}
+}

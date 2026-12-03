@@ -410,10 +410,19 @@ func runInteractiveSession(ctx context.Context, opts runAsOptions, sess wtsSessi
 	go func() {
 		select {
 		case <-ctx.Done():
+			cause := context.Cause(ctx)
 			watchErrMu.Lock()
-			watchErr = fmt.Errorf("job canceled or timed out: %w", ctx.Err())
+			if errors.Is(cause, ErrEmergencyStop) {
+				watchErr = fmt.Errorf("job halted: %w", ErrEmergencyStop)
+			} else {
+				watchErr = fmt.Errorf("job canceled or timed out: %w", ctx.Err())
+			}
 			watchErrMu.Unlock()
-			opts.LogWriter.WriteLine("INFO", "Terminating interactive user process tree due to timeout or shutdown...")
+			if errors.Is(cause, ErrEmergencyStop) {
+				opts.LogWriter.WriteLine("INFO", "Terminating interactive user process tree due to emergency STOP...")
+			} else {
+				opts.LogWriter.WriteLine("INFO", "Terminating interactive user process tree due to timeout or shutdown...")
+			}
 			if kErr := killPIDTree(int(pi.ProcessId)); kErr != nil {
 				opts.LogWriter.WriteLine("ERR", fmt.Sprintf("kill process tree error: %v", kErr))
 			}
@@ -589,8 +598,14 @@ func runS4UTask(ctx context.Context, opts runAsOptions, requestedUser string) (r
 
 		select {
 		case <-ctx.Done():
-			termErr = fmt.Errorf("job canceled or timed out: %w", ctx.Err())
-			opts.LogWriter.WriteLine("INFO", "Terminating headless S4U user task due to timeout or shutdown...")
+			cause := context.Cause(ctx)
+			if errors.Is(cause, ErrEmergencyStop) {
+				termErr = fmt.Errorf("job halted: %w", ErrEmergencyStop)
+				opts.LogWriter.WriteLine("INFO", "Terminating headless S4U user task due to emergency STOP...")
+			} else {
+				termErr = fmt.Errorf("job canceled or timed out: %w", ctx.Err())
+				opts.LogWriter.WriteLine("INFO", "Terminating headless S4U user task due to timeout or shutdown...")
+			}
 			if rawPID, pErr := os.ReadFile(pidPath); pErr == nil {
 				if pid, parseErr := strconv.Atoi(strings.TrimSpace(string(rawPID))); parseErr == nil && pid > 0 {
 					_ = killPIDTree(pid)

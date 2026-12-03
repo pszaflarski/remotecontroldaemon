@@ -184,6 +184,7 @@ func newTestGDriveConfig(t *testing.T) *config.Config {
 	t.Helper()
 	return &config.Config{
 		ComputerName:       "win-workstation",
+		DefaultPersona:     "tech-support",
 		GDriveEnabled:      true,
 		GDriveFolderName:   "RemoteControlMessaging",
 		GDrivePollInterval: 50 * time.Millisecond,
@@ -247,6 +248,9 @@ func TestSyncerEnsureFoldersCreateAndReuse(t *testing.T) {
 	}
 	if info.DefaultShell == "" || len(info.SupportedShells) == 0 {
 		t.Fatalf("expected default/supported shells in host_info.yaml: %+v", info)
+	}
+	if info.DefaultPersona != "tech-support" {
+		t.Fatalf("DefaultPersona = %q, want tech-support", info.DefaultPersona)
 	}
 }
 
@@ -574,6 +578,70 @@ func TestRetryAPITransientErrors(t *testing.T) {
 	})
 	if err == nil || nonRetryAttempts != 1 {
 		t.Fatalf("expected non-retryable 404 to fail after 1 attempt, got attempts=%d err=%v", nonRetryAttempts, err)
+	}
+}
+
+func TestSyncerEmergencyStopFolder(t *testing.T) {
+	api := newFakeDriveAPI()
+	cfg := newTestGDriveConfig(t)
+	s, err := NewSyncerWithAPI(context.Background(), cfg, api, log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatalf("NewSyncerWithAPI: %v", err)
+	}
+	defer s.Close()
+
+	var stopStates []bool
+	s.SetStopHandler(func(active bool) {
+		stopStates = append(stopStates, active)
+	})
+
+	ids := s.FolderIDs()
+	stopID, err := api.CreateFolder(context.Background(), ids.Host, "STOP")
+	if err != nil {
+		t.Fatalf("CreateFolder STOP: %v", err)
+	}
+
+	api.mu.Lock()
+	api.nodes["job-1"] = &memNode{
+		id:       "job-1",
+		name:     "test.yaml",
+		parentID: ids.Inbox,
+		mimeType: "text/yaml",
+		data:     []byte("command: echo blocked\n"),
+	}
+	api.mu.Unlock()
+
+	submits := 0
+	s.pollOnce(context.Background(), func(_ string, fetchAndArchive func(string) ([]byte, error)) (bool, error) {
+		submits++
+		_, err := fetchAndArchive("20261203T120000Z")
+		return true, err
+	})
+	if submits != 0 {
+		t.Fatalf("expected 0 submits while STOP folder exists, got %d", submits)
+	}
+	if len(stopStates) != 1 || !stopStates[0] {
+		t.Fatalf("expected stopHandler(true), got %v", stopStates)
+	}
+	inboxFiles, _ := api.ListFiles(context.Background(), ids.Inbox)
+	if len(inboxFiles) != 1 {
+		t.Fatalf("expected job-1 to remain in inbox while STOP exists, got %+v", inboxFiles)
+	}
+
+	// Remove STOP folder and verify polling clears stop state and claims the job.
+	if err := api.DeleteFile(context.Background(), stopID); err != nil {
+		t.Fatalf("DeleteFile STOP: %v", err)
+	}
+	s.pollOnce(context.Background(), func(_ string, fetchAndArchive func(string) ([]byte, error)) (bool, error) {
+		submits++
+		_, err := fetchAndArchive("20261203T120001Z")
+		return true, err
+	})
+	if submits != 1 {
+		t.Fatalf("expected 1 submit after STOP removed, got %d", submits)
+	}
+	if len(stopStates) != 2 || stopStates[1] {
+		t.Fatalf("expected stopHandler(false) on resume, got %v", stopStates)
 	}
 }
 

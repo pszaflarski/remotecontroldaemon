@@ -27,6 +27,7 @@ type Config struct {
 	ScriptType            string
 	ShellPath             string
 	DefaultRunAsUser      string
+	DefaultPersona        string
 	PollInterval          time.Duration
 	LogRotationInterval   time.Duration
 	LogFlushInterval      time.Duration
@@ -84,6 +85,13 @@ func Load(envPath string) (*Config, error) {
 		ScriptType:       strings.ToLower(get("SCRIPT_TYPE", "auto")),
 		ShellPath:        get("SHELL_PATH", ""),
 		DefaultRunAsUser: get("DEFAULT_RUN_AS_USER", ""),
+		DefaultPersona:   strings.ToLower(get("DEFAULT_PERSONA", "auto")),
+	}
+
+	switch cfg.DefaultPersona {
+	case "auto", "tech-support", "coding-agent":
+	default:
+		return nil, fmt.Errorf("invalid DEFAULT_PERSONA %q: must be one of auto, tech-support, coding-agent", cfg.DefaultPersona)
 	}
 
 	if cfg.ComputerName == "" || strings.EqualFold(cfg.ComputerName, "auto") {

@@ -47,12 +47,30 @@ func (f *fakeRcloneRunner) Run(_ context.Context, args ...string) ([]byte, error
 	case "lsf":
 		dir := strings.TrimRight(args[len(args)-1], "/")
 		prefix := dir + "/"
+		dirsOnly := false
+		for _, a := range args {
+			if a == "--dirs-only" {
+				dirsOnly = true
+				break
+			}
+		}
 		var names []string
-		for k := range f.files {
-			if strings.HasPrefix(k, prefix) {
-				rest := strings.TrimPrefix(k, prefix)
-				if !strings.Contains(rest, "/") {
-					names = append(names, rest)
+		if dirsOnly {
+			for k := range f.dirs {
+				if strings.HasPrefix(k, prefix) {
+					rest := strings.TrimPrefix(k, prefix)
+					if rest != "" && !strings.Contains(rest, "/") {
+						names = append(names, rest+"/")
+					}
+				}
+			}
+		} else {
+			for k := range f.files {
+				if strings.HasPrefix(k, prefix) {
+					rest := strings.TrimPrefix(k, prefix)
+					if !strings.Contains(rest, "/") {
+						names = append(names, rest)
+					}
 				}
 			}
 		}
@@ -306,5 +324,54 @@ func TestSyncerSkipsBlankFileUntilPopulated(t *testing.T) {
 	})
 	if submits != 1 {
 		t.Fatalf("expected 1 submit after populating blank.yaml, got %d", submits)
+	}
+}
+
+func TestSyncerEmergencyStopFolder(t *testing.T) {
+	runner := newFakeRcloneRunner()
+	cfg := newTestRcloneConfig(t)
+	s, err := NewSyncerWithRunner(context.Background(), cfg, runner, log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatalf("NewSyncerWithRunner: %v", err)
+	}
+	defer s.Close()
+
+	var stopStates []bool
+	s.SetStopHandler(func(active bool) {
+		stopStates = append(stopStates, active)
+	})
+
+	runner.mu.Lock()
+	runner.dirs[remoteJoin(s.hostRemote, "STOP")] = true
+	runner.files[remoteJoin(s.inboxRemote, "blocked.yaml")] = []byte("command: echo blocked\n")
+	runner.mu.Unlock()
+
+	submits := 0
+	s.pollOnce(context.Background(), func(_ string, fetchAndArchive func(string) ([]byte, error)) (bool, error) {
+		submits++
+		_, err := fetchAndArchive("20261203T120000Z")
+		return true, err
+	})
+	if submits != 0 {
+		t.Fatalf("expected 0 submits while STOP dir exists, got %d", submits)
+	}
+	if len(stopStates) != 1 || !stopStates[0] {
+		t.Fatalf("expected stopHandler(true), got %v", stopStates)
+	}
+
+	runner.mu.Lock()
+	delete(runner.dirs, remoteJoin(s.hostRemote, "STOP"))
+	runner.mu.Unlock()
+
+	s.pollOnce(context.Background(), func(_ string, fetchAndArchive func(string) ([]byte, error)) (bool, error) {
+		submits++
+		_, err := fetchAndArchive("20261203T120001Z")
+		return true, err
+	})
+	if submits != 1 {
+		t.Fatalf("expected 1 submit after STOP dir removed, got %d", submits)
+	}
+	if len(stopStates) != 2 || stopStates[1] {
+		t.Fatalf("expected stopHandler(false) on resume, got %v", stopStates)
 	}
 }

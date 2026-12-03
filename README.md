@@ -147,12 +147,13 @@ sudo ./rcdaemon status
 
 When using Option A (`GDRIVE_ENABLED=true`) or Option C (`RCLONE_ENABLED=true`), each daemon automatically publishes `RemoteControlMessaging/<COMPUTER_NAME>/host_info.yaml` on startup containing its OS, supported shells, and subfolder info.
 
-Set up the **base skill** first in the consumer Gemini app (`gemini.google.com`), then optionally add lightweight persona overlays that delegate all Drive queue mechanics to it:
+Set up the **base skill** first in the consumer Gemini app (`gemini.google.com`), then add the lightweight persona overlays that delegate all Drive queue mechanics to it:
 
-1. **Base skill (required):** **[skills/remote-control-operator.md](skills/remote-control-operator.md)** — Save as **`remote-control-operator`**. Handles dynamic `host_info.yaml` discovery, raw `.yaml` file upload, `inbox/` readiness, `scratchpad/`, and `artifacts/`.
-2. **Lightweight persona overlays (optional — delegate to `remote-control-operator`):**
-   - **[skills/tech-support.md](skills/tech-support.md)** — Save as **`tech-support`**. Friendly, plain-language helper for non-technical users.
+1. **Base skill (required):** **[skills/remote-control-operator.md](skills/remote-control-operator.md)** — Save as **`remote-control-operator`**. Handles dynamic `host_info.yaml` discovery, `STOP` safety checks, raw `.yaml` file upload, `inbox/` readiness, `scratchpad/`, `artifacts/`, and mandatory context-based persona routing (`tech-support` for general requests, `coding-agent` for coding requests).
+2. **Lightweight persona overlays (recommended — delegate to `remote-control-operator`):**
+   - **[skills/tech-support.md](skills/tech-support.md)** — Save as **`tech-support`**. Friendly, plain-language helper for non-technical users and general computer requests.
    - **[skills/coding-agent.md](skills/coding-agent.md)** — Save as **`coding-agent`**. Project-focused coding assistant making heavy use of `scratchpad/` (project notes, staged scripts/patches) and `artifacts/` (diffs, test/build reports, previews).
+3. **Optional per-computer pinning:** Set `DEFAULT_PERSONA=tech-support` or `DEFAULT_PERSONA=coding-agent` in `.env` (default: `auto`) to publish `default_persona` in `host_info.yaml` so Gemini prioritizes that overlay whenever interacting with that specific computer.
 
 **Quick test:** Ask Gemini *"Which computers are available, and how much free disk space do I have?"*
 
@@ -165,6 +166,7 @@ Because `rcdaemon` executes commands from `inbox/` (as `LocalSystem` / `root` wh
 2. **Use least privilege when admin access isn't needed:** If your workflows don't require `LocalSystem` / `root`, run `rcdaemon` interactively (`rcdaemon run`) or as a user-level logon task / unprivileged `systemd --user` service under a standard account instead.
 3. **Write atomically** when dropping local jobs into `inbox/`: write to `job.yaml.tmp` first, then rename to `job.yaml` so the daemon never reads a partial file.
 4. **Audit `completed/` and `archive/`**: every job preserves the original YAML in `archive/`, plus the generated script, metadata YAML, and full stdout/stderr log ending with `{script} ended successfully` or `{script} failed` in `completed/`.
+5. **Emergency `STOP` folder (kill switch)**: create a folder named `STOP` inside the computer's root folder (next to `host_info.yaml` on Google Drive/remote, or inside `MESSAGING_DIR` locally). As soon as `rcdaemon` detects `STOP`, it immediately kills all running job process trees and refuses to claim any new jobs until **you** delete the `STOP` folder. Gemini skills also treat `STOP` as a hard halt and will never delete it.
 
 ---
 
@@ -248,6 +250,7 @@ Copy `.env.example` to `.env` (or pass `--env /path/to/.env`). Relative paths su
 | `SCRIPT_TYPE` | `auto` | `auto` (`ps1` on Windows, `sh` on Linux/macOS), `ps1`, `bat`, or `sh` |
 | `SHELL_PATH` | *(empty)* | Optional explicit shell executable (`pwsh`, `powershell.exe`, `cmd.exe`, `/bin/bash`, `/bin/sh`) |
 | `DEFAULT_RUN_AS_USER` | *(empty)* | Default user account for `run_as_user: auto` when headless (`DOMAIN\username` on Windows, `username` on Linux) |
+| `DEFAULT_PERSONA` | `auto` | Default Gemini persona overlay published to `host_info.yaml`: `auto` (context-based), `tech-support`, or `coding-agent` |
 | `POLL_INTERVAL` | `1s` | How frequently `inbox/` is scanned |
 | `LOG_ROTATION_INTERVAL` | `60s` | Time slice per `{UTC}_output_part{n}.log` file |
 | `LOG_FLUSH_INTERVAL` | `5s` | How frequently buffered output is flushed to disk |

@@ -26,6 +26,12 @@ type RemotePoller interface {
 	Close() error
 }
 
+// RemoteStopNotifier is an optional interface implemented by RemotePollers that
+// detect a remote emergency STOP folder and notify the daemon of its state.
+type RemoteStopNotifier interface {
+	SetStopHandler(fn func(active bool))
+}
+
 type inboxFileState struct {
 	size        int64
 	modTime     time.Time
@@ -42,8 +48,13 @@ type Daemon struct {
 	wg           sync.WaitGroup
 	remotePoller RemotePoller
 
-	jobsMu  sync.RWMutex
-	jobsCtx context.Context
+	jobsMu        sync.RWMutex
+	jobsCtx       context.Context
+	jobsCancel    context.CancelCauseFunc
+	localStopped  bool
+	remoteStopped bool
+	stopActive    bool
+	shuttingDown  bool
 
 	seenMu sync.Mutex
 	seen   map[string]inboxFileState
@@ -80,6 +91,60 @@ func (d *Daemon) SetRemoteSync(rs job.RemoteSync) {
 // SetRemotePoller configures an optional external inbox poller (such as Google Drive).
 func (d *Daemon) SetRemotePoller(rp RemotePoller) {
 	d.remotePoller = rp
+	if notifier, ok := rp.(RemoteStopNotifier); ok {
+		notifier.SetStopHandler(d.SetRemoteEmergencyStop)
+	}
+}
+
+// SetRemoteEmergencyStop updates the daemon's remote emergency STOP state.
+func (d *Daemon) SetRemoteEmergencyStop(active bool) {
+	d.updateEmergencyStop("remote", active)
+}
+
+// IsEmergencyStopped reports whether either the local or remote STOP folder is active.
+func (d *Daemon) IsEmergencyStopped() bool {
+	d.jobsMu.RLock()
+	defer d.jobsMu.RUnlock()
+	return d.stopActive
+}
+
+func (d *Daemon) updateEmergencyStop(source string, active bool) {
+	d.jobsMu.Lock()
+	defer d.jobsMu.Unlock()
+
+	if source == "local" {
+		d.localStopped = active
+	} else if source == "remote" {
+		d.remoteStopped = active
+	}
+
+	nowStopped := d.localStopped || d.remoteStopped
+	if nowStopped == d.stopActive {
+		return
+	}
+
+	d.stopActive = nowStopped
+	if nowStopped {
+		d.logger.Printf("EMERGENCY STOP activated (source=%s): halting all running jobs and blocking new jobs until STOP folder is removed", source)
+		if d.jobsCancel != nil {
+			d.jobsCancel(job.ErrEmergencyStop)
+		}
+		return
+	}
+
+	d.logger.Printf("EMERGENCY STOP cleared (source=%s): resuming job processing", source)
+	if !d.shuttingDown {
+		d.jobsCtx, d.jobsCancel = context.WithCancelCause(context.Background())
+	}
+}
+
+func (d *Daemon) currentJobsCtx() (context.Context, bool, bool) {
+	d.jobsMu.RLock()
+	defer d.jobsMu.RUnlock()
+	if d.shuttingDown || d.stopActive || d.jobsCtx == nil || d.jobsCtx.Err() != nil {
+		return nil, false, d.stopActive
+	}
+	return d.jobsCtx, true, false
 }
 
 // Run ensures directories exist, recovers any orphaned jobs from processing/,
@@ -92,11 +157,20 @@ func (d *Daemon) Run(ctx context.Context) error {
 		return err
 	}
 
-	jobsCtx, jobsCancel := context.WithCancel(context.Background())
-	defer jobsCancel()
+	jobsCtx, jobsCancel := context.WithCancelCause(context.Background())
+	defer func() {
+		d.jobsMu.Lock()
+		cancel := d.jobsCancel
+		d.jobsMu.Unlock()
+		if cancel != nil {
+			cancel(context.Canceled)
+		}
+	}()
 
 	d.jobsMu.Lock()
 	d.jobsCtx = jobsCtx
+	d.jobsCancel = jobsCancel
+	d.shuttingDown = false
 	d.jobsMu.Unlock()
 
 	d.logger.Printf("daemon started (inbox=%s, script_type=%s, poll=%s, settle=%s, rot=%s, flush=%s, max_concurrent=%d, gdrive=%v)",
@@ -119,7 +193,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	}
 
 	// Perform an immediate initial scan before waiting for the first tick.
-	d.scanInbox(pollCtx, jobsCtx)
+	d.scanInbox(pollCtx)
 
 	ticker := time.NewTicker(d.cfg.PollInterval)
 	defer ticker.Stop()
@@ -127,10 +201,21 @@ func (d *Daemon) Run(ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
+			d.jobsMu.Lock()
+			d.shuttingDown = true
+			d.jobsMu.Unlock()
+
 			pollCancel()
 			<-pollerDone
 			d.logger.Printf("shutdown requested; waiting up to %s for active jobs...", d.cfg.ShutdownGracePeriod)
-			d.waitForJobs(jobsCancel)
+			d.waitForJobs(func() {
+				d.jobsMu.Lock()
+				cancel := d.jobsCancel
+				d.jobsMu.Unlock()
+				if cancel != nil {
+					cancel(context.Canceled)
+				}
+			})
 			if d.remotePoller != nil {
 				if err := d.remotePoller.Close(); err != nil {
 					d.logger.Printf("error closing remote poller: %v", err)
@@ -139,7 +224,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 			d.logger.Printf("daemon stopped cleanly")
 			return nil
 		case <-ticker.C:
-			d.scanInbox(pollCtx, jobsCtx)
+			d.scanInbox(pollCtx)
 		}
 	}
 }
@@ -155,12 +240,13 @@ func (d *Daemon) SubmitRemoteJob(originalName string, fetchAndArchiveRemote func
 		}
 	}
 
-	d.jobsMu.RLock()
-	jobsCtx := d.jobsCtx
-	d.jobsMu.RUnlock()
-	if jobsCtx == nil || jobsCtx.Err() != nil {
+	jobsCtx, ok, stopped := d.currentJobsCtx()
+	if !ok {
 		if d.sem != nil {
 			<-d.sem
+		}
+		if stopped {
+			return false, job.ErrEmergencyStop
 		}
 		return false, context.Canceled
 	}
@@ -196,7 +282,7 @@ func (d *Daemon) SubmitRemoteJob(originalName string, fetchAndArchiveRemote func
 	return true, nil
 }
 
-func (d *Daemon) waitForJobs(jobsCancel context.CancelFunc) {
+func (d *Daemon) waitForJobs(cancelCurrentJobs func()) {
 	done := make(chan struct{})
 	go func() {
 		d.wg.Wait()
@@ -204,7 +290,7 @@ func (d *Daemon) waitForJobs(jobsCancel context.CancelFunc) {
 	}()
 
 	if d.cfg.ShutdownGracePeriod == 0 {
-		jobsCancel()
+		cancelCurrentJobs()
 		<-done
 		return
 	}
@@ -217,12 +303,20 @@ func (d *Daemon) waitForJobs(jobsCancel context.CancelFunc) {
 		return
 	case <-timer.C:
 		d.logger.Printf("grace period elapsed; canceling remaining active jobs")
-		jobsCancel()
+		cancelCurrentJobs()
 		<-done
 	}
 }
 
-func (d *Daemon) scanInbox(pollCtx, jobsCtx context.Context) {
+func (d *Daemon) scanInbox(pollCtx context.Context) {
+	stopInfo, stopErr := os.Stat(filepath.Join(d.cfg.MessagingDir, "STOP"))
+	d.updateEmergencyStop("local", stopErr == nil && stopInfo.IsDir())
+
+	jobsCtx, ok, _ := d.currentJobsCtx()
+	if !ok {
+		return
+	}
+
 	entries, err := os.ReadDir(d.cfg.InboxDir)
 	if err != nil {
 		d.logger.Printf("failed reading inbox %q: %v", d.cfg.InboxDir, err)
@@ -242,7 +336,7 @@ func (d *Daemon) scanInbox(pollCtx, jobsCtx context.Context) {
 	d.pruneSeen(present)
 
 	for _, entry := range entries {
-		if pollCtx.Err() != nil {
+		if pollCtx.Err() != nil || d.IsEmergencyStopped() {
 			return
 		}
 		if entry.IsDir() {

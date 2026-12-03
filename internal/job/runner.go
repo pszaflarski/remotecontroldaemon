@@ -21,6 +21,9 @@ import (
 	"remote-control-daemon/internal/config"
 )
 
+// ErrEmergencyStop is the cancellation cause used when an emergency STOP folder is active.
+var ErrEmergencyStop = errors.New("emergency STOP folder detected")
+
 // Runner executes claimed inbox YAML files and recovers orphaned jobs.
 type Runner struct {
 	cfg        *config.Config
@@ -170,8 +173,12 @@ func (r *Runner) ExecuteClaimedFile(ctx context.Context, jobID, originalFileName
 				defer res.Cleanup()
 			}
 			runErr := res.Err
-			if runErr != nil && errors.Is(jobCtx.Err(), context.DeadlineExceeded) {
-				runErr = fmt.Errorf("job timed out after %s (%w)", timeout, runErr)
+			if runErr != nil {
+				if errors.Is(context.Cause(jobCtx), ErrEmergencyStop) {
+					runErr = fmt.Errorf("job halted: %w", ErrEmergencyStop)
+				} else if errors.Is(jobCtx.Err(), context.DeadlineExceeded) {
+					runErr = fmt.Errorf("job timed out after %s (%w)", timeout, runErr)
+				}
 			}
 			if res.ExitCode < 0 && runErr != nil {
 				logWriter.WriteLine("ERR", runErr.Error())
@@ -239,14 +246,21 @@ func (r *Runner) ExecuteClaimedFile(ctx context.Context, jobID, originalFileName
 	go func() {
 		select {
 		case <-jobCtx.Done():
+			cause := context.Cause(jobCtx)
 			watchErrMu.Lock()
-			if errors.Is(jobCtx.Err(), context.DeadlineExceeded) {
+			if errors.Is(cause, ErrEmergencyStop) {
+				watchErr = fmt.Errorf("job halted: %w", ErrEmergencyStop)
+			} else if errors.Is(jobCtx.Err(), context.DeadlineExceeded) {
 				watchErr = fmt.Errorf("job timed out after %s", timeout)
 			} else {
 				watchErr = fmt.Errorf("job canceled: %w", jobCtx.Err())
 			}
 			watchErrMu.Unlock()
-			logWriter.WriteLine("INFO", "Terminating process tree due to timeout or shutdown...")
+			if errors.Is(cause, ErrEmergencyStop) {
+				logWriter.WriteLine("INFO", "Terminating process tree due to emergency STOP...")
+			} else {
+				logWriter.WriteLine("INFO", "Terminating process tree due to timeout or shutdown...")
+			}
 			if kErr := killProcessTree(cmd); kErr != nil {
 				logWriter.WriteLine("ERR", fmt.Sprintf("kill process tree error: %v", kErr))
 			}
