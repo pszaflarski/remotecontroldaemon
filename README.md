@@ -195,6 +195,7 @@ messaging/
   processing/  <- Active {UTC}_input.yaml, {UTC}_input.{ps1|bat|sh}, {UTC}_output_part{n}.log
   completed/   <- Final {UTC}_input.yaml, {UTC}_input.{ext}, and consolidated {UTC}_output.log
   artifacts/   <- Supplementary files written by jobs to $RC_ARTIFACTS_DIR ({UTC}_<filename>)
+  STOP/        <- Optional user-only kill-switch folder (in <computer_name>/ on remote or messaging/ locally)
 ```
 *(Remote sync also provisions a `scratchpad/` folder on Drive/remote that the daemon never modifies or deletes, for agent notes, drafts, and staged scripts fetched via `scratchpad-get`.)*
 
@@ -312,6 +313,40 @@ command: |
 > - To cancel a staged update before it applies, delete `rcdaemon(.exe).new`; the daemon resumes claiming jobs.
 > - If the swap fails, the staged file is renamed to `rcdaemon(.exe).new.failed` and the daemon restarts on the old binary. To roll back manually, stop the service, rename `rcdaemon(.exe).old` back to `rcdaemon(.exe)`, and start it.
 > - A long-running job delays the update until it finishes. Use the `STOP` folder if you need to force-halt everything first.
+
+### Emergency Stop (`STOP` Folder)
+
+You can immediately halt all activity on any machine from Google Drive (or locally) without SSH or remote desktop access:
+
+- **Trigger:** Create an empty folder named `STOP` inside the computer's root folder—next to `host_info.yaml` (`RemoteControlMessaging/<COMPUTER_NAME>/STOP`) on Google Drive / `rclone`, or inside `MESSAGING_DIR` (`<MESSAGING_DIR>/STOP`) locally.
+- **Immediate effect:** On the next poll tick, `rcdaemon` cancels all active jobs and kills every daemon-created process tree (standard jobs, interactive Windows WTS sessions, headless S4U tasks, and Unix UID-switched jobs), finalizes them in `completed/` as `failed` (`job halted: emergency STOP folder detected`), and refuses to claim any new local or remote jobs.
+- **Fail-safe polling:** If checking for the remote `STOP` folder fails due to a transient network/API error, the poller skips claiming jobs on that tick rather than assuming it is safe to run.
+- **How to resume:** Delete (or trash) the `STOP` folder yourself. `rcdaemon` continues checking for `STOP` on every poll interval even while halted and automatically resumes normal job processing on the next tick (no service restart required). Local and remote `STOP` folders are tracked independently.
+- **Agent guardrails:** The Gemini skills check for `STOP` before submitting any job and are strictly forbidden from creating, renaming, moving, or deleting `STOP`—only the human user can clear it.
+
+### User-Level Execution & Least Privilege (`FORCE_RUN_AS_USER` & `SERVICE_USER`)
+
+By default, `rcdaemon` keeps `FORCE_RUN_AS_USER=false` and `SERVICE_USER=` (empty) so existing `LocalSystem` / `root` deployments continue working unchanged when updated. You can restrict permissions per machine in two ways:
+
+1. **Enforce regular-user execution for every job (`FORCE_RUN_AS_USER=true`):**
+   - Keeps the service able to start before login (and run `stage-update`), while ensuring **all job scripts** run under a non-admin user account:
+     ```dotenv
+     # Windows example
+     DEFAULT_RUN_AS_USER=MYPC\peter
+     FORCE_RUN_AS_USER=true
+     ```
+     ```dotenv
+     # Linux example
+     DEFAULT_RUN_AS_USER=peter
+     FORCE_RUN_AS_USER=true
+     ```
+   - Jobs that omit `run_as_user` automatically run as `DEFAULT_RUN_AS_USER` (using an active desktop session on Windows if signed in, or headless S4U / Unix UID switch when signed out), or `auto` if `DEFAULT_RUN_AS_USER` is blank.
+   - Any job targeting a privileged account (`SYSTEM`, `NT AUTHORITY\SYSTEM`, `LocalSystem`, `LocalService`, `NetworkService`, `root`, or machine `$` accounts)—or configuring `DEFAULT_RUN_AS_USER` to one—is rejected before execution.
+   - `rcdaemon` publishes `force_run_as_user: true` in `host_info.yaml` and logs it on startup.
+
+2. **Run the entire daemon as an unprivileged user (`SERVICE_USER` / user logon task):**
+   - **Linux `systemd`:** Set `SERVICE_USER=<username>` in `.env` before running `sudo ./rcdaemon --env /opt/rcdaemon/.env install` to write `User=<username>` into the `systemd` unit file.
+   - **Windows:** Run `rcdaemon.exe --env C:\path\to\.env run` via a standard user Task Scheduler task (without *Run with highest privileges*) instead of installing the `LocalSystem` service.
 
 ### Cross-Compiling for Linux (from Windows)
 
