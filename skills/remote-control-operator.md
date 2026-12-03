@@ -85,4 +85,12 @@ command: |
 2. In `processing/` (`folders.processing_id`), match `{UTC}_input.yaml` where `input file name` equals `<name>.yaml`, and read `{UTC}_output_part{n}.log` for live progress.
 3. In `completed/` (`folders.completed_id`), match `{UTC}_input.yaml`, check `status` (`succeeded` / `failed`), `exit_code`, `duration`, and `artifacts`, and read `{UTC}_output.log` (which ends with `ended successfully` or `failed`).
 4. If `artifacts` is non-empty, inspect or surface those files from `folders.artifacts_id`. Summarize the result clearly for the user; if `failed`, report the error details and suggest a fix.
+
+## 6. Updating the Runner Itself (Self-Update)
+- **Never** stop, restart, uninstall, or kill the runner service from a job (for example `Stop-Service`, `systemctl stop`, `taskkill rcdaemon`). The runner kills a job's processes when it stops, so the job dies partway through and leaves the computer unreachable.
+- To update the runner, have the job build or download the new binary to a **different path** (never over the running binary), then hand it off with:
+  - Windows (`ps1`): `& $env:RC_DAEMON_BIN --env $env:RC_ENV_FILE stage-update <path-to-new-binary>`
+  - Linux (`sh`): `"$RC_DAEMON_BIN" --env "$RC_ENV_FILE" stage-update <path-to-new-binary>`
+- `stage-update` checks that the new binary starts before staging it. The runner then pauses new jobs, waits for running jobs to finish, swaps binaries, and restarts itself.
+- Confirm with the user before submitting an update job. Afterwards, re-read `host_info.yaml` and check that `daemon_version` and `daemon_started_utc` changed before reporting success. Jobs submitted while an update is pending stay in `inbox/` and run after the restart.
 ```

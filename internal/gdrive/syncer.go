@@ -20,6 +20,7 @@ import (
 	"google.golang.org/api/googleapi"
 	"gopkg.in/yaml.v3"
 
+	"remote-control-daemon/internal/buildinfo"
 	"remote-control-daemon/internal/config"
 	"remote-control-daemon/internal/daemon"
 	"remote-control-daemon/internal/job"
@@ -76,6 +77,7 @@ type HostInfo struct {
 	LogRotationInterval string         `yaml:"log_rotation_interval"`
 	MaxConcurrentJobs   int            `yaml:"max_concurrent_jobs"`
 	DaemonStartedUTC    string         `yaml:"daemon_started_utc"`
+	DaemonVersion       string         `yaml:"daemon_version"`
 	Folders             HostFolderInfo `yaml:"folders"`
 }
 
@@ -275,6 +277,7 @@ func (s *Syncer) PublishHostInfo(ctx context.Context) error {
 		LogRotationInterval: s.cfg.LogRotationInterval.String(),
 		MaxConcurrentJobs:   s.cfg.MaxConcurrentJobs,
 		DaemonStartedUTC:    time.Now().UTC().Format(time.RFC3339),
+		DaemonVersion:       buildinfo.String(),
 		Folders: HostFolderInfo{
 			RootName:     rootName,
 			RootID:       s.folders.Root,

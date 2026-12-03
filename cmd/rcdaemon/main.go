@@ -2,21 +2,25 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sync"
 
 	"github.com/kardianos/service"
 
+	"remote-control-daemon/internal/buildinfo"
 	"remote-control-daemon/internal/config"
 	"remote-control-daemon/internal/daemon"
 	"remote-control-daemon/internal/gdrive"
 	"remote-control-daemon/internal/rclone"
+	"remote-control-daemon/internal/selfupdate"
 )
 
 const (
@@ -38,7 +42,17 @@ func (p *program) Start(s service.Service) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	doneCh := make(chan struct{})
 
+	if !service.Interactive() {
+		if err := ensureServiceRecovery(serviceName); err != nil {
+			p.logger.Printf("warning: could not configure service restart-on-failure (needed for self-update): %v", err)
+		}
+	}
+
 	d := daemon.New(p.cfg, p.logger)
+	if exe, err := selfupdate.CurrentExecutable(); err == nil {
+		d.SetUpdateCheck(func() bool { return selfupdate.Pending(exe) })
+	}
+	p.logger.Printf("rcdaemon version %s", buildinfo.String())
 	if p.cfg.RcloneEnabled {
 		syncer, err := rclone.NewSyncer(ctx, p.cfg, p.logger)
 		if err != nil {
@@ -64,12 +78,47 @@ func (p *program) Start(s service.Service) error {
 
 	go func() {
 		defer close(doneCh)
-		if err := d.Run(ctx); err != nil {
+		err := d.Run(ctx)
+		if errors.Is(err, daemon.ErrRestartRequested) {
+			p.applyUpdateAndRestart()
+			return
+		}
+		if err != nil {
 			p.logger.Printf("daemon exited with error: %v", err)
 		}
 	}()
 	return nil
 }
+
+// applyUpdateAndRestart swaps in the staged binary and restarts the process.
+// As a service, it exits non-zero so the service manager (Windows SCM recovery
+// actions / systemd Restart=always) starts the new binary. Interactively, it
+// relaunches itself with the same arguments.
+func (p *program) applyUpdateAndRestart() {
+	exe, err := selfupdate.CurrentExecutable()
+	if err != nil {
+		p.logger.Printf("self-update: cannot resolve executable: %v (restarting on current binary)", err)
+	} else if err := selfupdate.Apply(exe); err != nil {
+		p.logger.Printf("self-update: apply failed: %v (staged file moved to %s; restarting on current binary)", err, selfupdate.FailedPath(exe))
+	} else {
+		p.logger.Printf("self-update: installed new binary at %s (previous kept at %s); restarting", exe, selfupdate.BackupPath(exe))
+	}
+
+	if service.Interactive() && exe != "" {
+		cmd := exec.Command(exe, os.Args[1:]...)
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+		if err := cmd.Start(); err != nil {
+			p.logger.Printf("self-update: relaunch failed: %v", err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	os.Exit(restartExitCode)
+}
+
+// restartExitCode is a non-zero exit so service managers treat the exit as a failure
+// and apply their restart policy.
+const restartExitCode = 3
 
 func (p *program) Stop(s service.Service) error {
 	p.mu.Lock()
@@ -89,7 +138,7 @@ func (p *program) Stop(s service.Service) error {
 func main() {
 	envFlag := flag.String("env", "", "Path to .env configuration file")
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "Usage: %s [--env <path>] [run|install|uninstall|start|stop|status|init-remote|scratchpad-list|scratchpad-get <name> <dest>|rclone-setup|gdrive-auth]\n", filepath.Base(os.Args[0]))
+		fmt.Fprintf(os.Stderr, "Usage: %s [--env <path>] [run|install|uninstall|start|stop|status|version|stage-update <new-binary>|init-remote|scratchpad-list|scratchpad-get <name> <dest>|rclone-setup|gdrive-auth]\n", filepath.Base(os.Args[0]))
 		flag.PrintDefaults()
 	}
 	flag.Parse()
@@ -129,6 +178,10 @@ func main() {
 		svcOpts["Restart"] = "always"
 	} else if runtime.GOOS == "windows" {
 		svcOpts["StartType"] = "automatic"
+		// Restart automatically when the process exits unexpectedly (also used by self-update).
+		svcOpts["OnFailure"] = "restart"
+		svcOpts["OnFailureDelayDuration"] = "5s"
+		svcOpts["OnFailureResetPeriod"] = 60
 	}
 
 	svcConfig := &service.Config{
@@ -149,6 +202,24 @@ func main() {
 	}
 
 	switch action {
+	case "version":
+		fmt.Println(buildinfo.String())
+		return
+	case "stage-update":
+		if flag.NArg() < 2 {
+			logger.Fatalf("usage: %s [--env <path>] stage-update <path-to-new-binary>", filepath.Base(os.Args[0]))
+		}
+		exe, eErr := selfupdate.CurrentExecutable()
+		if eErr != nil {
+			logger.Fatalf("stage-update: resolve current executable: %v", eErr)
+		}
+		newVersion, sErr := selfupdate.Stage(context.Background(), flag.Arg(1), exe, cfg.EnvFilePath, nil)
+		if sErr != nil {
+			logger.Fatalf("stage-update failed: %v", sErr)
+		}
+		fmt.Printf("staged update: %s -> %s\n", buildinfo.String(), newVersion)
+		fmt.Printf("staged at %s; the daemon will pause new jobs, wait for running jobs (including this one) to finish, then swap binaries and restart.\n", selfupdate.StagedPath(exe))
+		return
 	case "init-remote":
 		ctx := context.Background()
 		if cfg.GDriveEnabled {

@@ -219,7 +219,7 @@ command: "echo Hello World"
 - `RC_JOB_ID`: Job UTC ID (`YYYYMMDDTHHMMSSZ`)
 - `RC_ARTIFACTS_DIR`: Per-job staging directory; any files written here are collected into `artifacts/` (and uploaded to remote `artifacts/`) and listed under `artifacts:` in `{UTC}_input.yaml`
 - `RC_COMPUTER_NAME`: Configured `COMPUTER_NAME`
-- `RC_DAEMON_BIN` & `RC_ENV_FILE`: Full paths to the `rcdaemon` binary and `.env` (for helper commands such as `scratchpad-get`)
+- `RC_DAEMON_BIN` & `RC_ENV_FILE`: Full paths to the `rcdaemon` binary and `.env` (for helper commands such as `scratchpad-get` and `stage-update`)
 
 ### Generated Job Metadata (`{UTC}_input.yaml`)
 
@@ -272,6 +272,44 @@ Copy `.env.example` to `.env` (or pass `--env /path/to/.env`). Relative paths su
 | `RCLONE_CONFIG_FILE` | `rclone.conf` | Path to dedicated `rclone.conf` file (relative to `.env` directory if not absolute) |
 | `RCLONE_REMOTE` | `gdrive:RemoteControlMessaging` | Remote root folder path in `rclone` (`remote:Folder`) |
 | `RCLONE_POLL_INTERVAL` | `5s` | How often remote `inbox/` is polled via `rclone` |
+
+### Self-Update (Remote Upgrades via a Job)
+
+A job can't simply stop the service and replace `rcdaemon`: the daemon kills a job's whole process tree when it shuts down, and Windows locks a running `.exe`. Instead, the daemon updates itself:
+
+1. A job builds (or downloads) the new binary to **a different path**, then runs `stage-update`, which runs the new binary's `version` command against the current `.env` to make sure it starts, and stages it as `rcdaemon(.exe).new`.
+2. The daemon sees the staged file, **stops claiming new jobs** (queued jobs stay in `inbox/`), and **waits for every running job to finish** (including the staging job, so its log uploads normally). It never kills running jobs for an update.
+3. Once idle, it drains remote uploads, swaps the binaries (previous binary kept as `rcdaemon(.exe).old`), and exits so the service manager restarts it on the new version (Windows service recovery / systemd `Restart=always`). In interactive `run` mode it relaunches itself.
+4. The new `daemon_version` and `daemon_started_utc` appear in `host_info.yaml` once it's back.
+
+**Windows (`ps1`) example job:**
+```yaml
+timeout_seconds: 600
+command: |
+  Set-Location C:\path\to\RemoteControlDaemon
+  git pull --ff-only
+  $new = Join-Path $env:TEMP "rcdaemon-new.exe"
+  go build -o $new ./cmd/rcdaemon
+  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+  & $env:RC_DAEMON_BIN --env $env:RC_ENV_FILE stage-update $new
+```
+
+**Linux (`sh`) example job:**
+```yaml
+timeout_seconds: 600
+command: |
+  set -e
+  cd /opt/rcdaemon/src
+  git pull --ff-only
+  go build -o /tmp/rcdaemon-new ./cmd/rcdaemon
+  "$RC_DAEMON_BIN" --env "$RC_ENV_FILE" stage-update /tmp/rcdaemon-new
+```
+
+> [!NOTE]
+> - The Windows service configures its own restart-on-failure recovery actions on startup, so services installed before this feature work without reinstalling.
+> - To cancel a staged update before it applies, delete `rcdaemon(.exe).new`; the daemon resumes claiming jobs.
+> - If the swap fails, the staged file is renamed to `rcdaemon(.exe).new.failed` and the daemon restarts on the old binary. To roll back manually, stop the service, rename `rcdaemon(.exe).old` back to `rcdaemon(.exe)`, and start it.
+> - A long-running job delays the update until it finishes. Use the `STOP` folder if you need to force-halt everything first.
 
 ### Cross-Compiling for Linux (from Windows)
 

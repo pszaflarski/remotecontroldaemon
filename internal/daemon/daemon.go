@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"remote-control-daemon/internal/config"
@@ -55,6 +57,11 @@ type Daemon struct {
 	remoteStopped bool
 	stopActive    bool
 	shuttingDown  bool
+	updatePending bool
+
+	// updateCheck reports whether a staged self-update is waiting to be applied.
+	updateCheck func() bool
+	activeJobs  atomic.Int64
 
 	seenMu sync.Mutex
 	seen   map[string]inboxFileState
@@ -138,13 +145,67 @@ func (d *Daemon) updateEmergencyStop(source string, active bool) {
 	}
 }
 
-func (d *Daemon) currentJobsCtx() (context.Context, bool, bool) {
+// errUpdatePending means new jobs are paused while a staged self-update waits for idle.
+var errUpdatePending = errors.New("self-update pending")
+
+// ErrRestartRequested is returned by Run when a staged self-update is ready to apply:
+// all running jobs have finished and remote uploads have drained, so the caller should
+// swap the binary and restart the process.
+var ErrRestartRequested = errors.New("daemon restart requested to apply staged update")
+
+// SetUpdateCheck installs a function reporting whether a staged self-update is pending.
+func (d *Daemon) SetUpdateCheck(fn func() bool) {
+	d.updateCheck = fn
+}
+
+// currentJobsCtx returns the context for new jobs, or a reason why no new jobs may start.
+func (d *Daemon) currentJobsCtx() (context.Context, error) {
 	d.jobsMu.RLock()
 	defer d.jobsMu.RUnlock()
-	if d.shuttingDown || d.stopActive || d.jobsCtx == nil || d.jobsCtx.Err() != nil {
-		return nil, false, d.stopActive
+	switch {
+	case d.stopActive:
+		return nil, job.ErrEmergencyStop
+	case d.shuttingDown || d.jobsCtx == nil || d.jobsCtx.Err() != nil:
+		return nil, context.Canceled
+	case d.updatePending:
+		return nil, errUpdatePending
 	}
-	return d.jobsCtx, true, false
+	return d.jobsCtx, nil
+}
+
+// updateReadyToApply re-checks the staged update and reports whether it can be applied
+// now (an update is pending and no jobs are running). While pending, new jobs are paused.
+func (d *Daemon) updateReadyToApply() bool {
+	if d.updateCheck == nil {
+		return false
+	}
+	staged := d.updateCheck()
+
+	d.jobsMu.Lock()
+	if staged && !d.updatePending {
+		d.updatePending = true
+		d.logger.Printf("staged self-update detected: pausing new jobs until %d active job(s) finish", d.activeJobs.Load())
+	} else if !staged && d.updatePending {
+		d.updatePending = false
+		d.logger.Printf("staged self-update was removed: resuming job processing")
+	}
+	pending := d.updatePending
+	d.jobsMu.Unlock()
+
+	return pending && d.activeJobs.Load() == 0
+}
+
+func (d *Daemon) startJob(jobsCtx context.Context, id, orig, arch string) {
+	d.wg.Add(1)
+	d.activeJobs.Add(1)
+	go func() {
+		defer d.wg.Done()
+		defer d.activeJobs.Add(-1)
+		if d.sem != nil {
+			defer func() { <-d.sem }()
+		}
+		d.runner.ExecuteClaimedFile(jobsCtx, id, orig, arch)
+	}()
 }
 
 // Run ensures directories exist, recovers any orphaned jobs from processing/,
@@ -224,6 +285,20 @@ func (d *Daemon) Run(ctx context.Context) error {
 			d.logger.Printf("daemon stopped cleanly")
 			return nil
 		case <-ticker.C:
+			// Check for a staged update before scanning so new jobs pause immediately.
+			if d.updateReadyToApply() {
+				d.logger.Printf("no active jobs; stopping pollers and draining uploads before applying staged update")
+				pollCancel()
+				<-pollerDone
+				// A remote claim may have raced the pause; let any such job finish.
+				d.wg.Wait()
+				if d.remotePoller != nil {
+					if err := d.remotePoller.Close(); err != nil {
+						d.logger.Printf("error closing remote poller: %v", err)
+					}
+				}
+				return ErrRestartRequested
+			}
 			d.scanInbox(pollCtx)
 		}
 	}
@@ -240,15 +315,16 @@ func (d *Daemon) SubmitRemoteJob(originalName string, fetchAndArchiveRemote func
 		}
 	}
 
-	jobsCtx, ok, stopped := d.currentJobsCtx()
-	if !ok {
+	jobsCtx, reason := d.currentJobsCtx()
+	if reason != nil {
 		if d.sem != nil {
 			<-d.sem
 		}
-		if stopped {
-			return false, job.ErrEmergencyStop
+		if errors.Is(reason, errUpdatePending) {
+			// Treat like backpressure: leave remote inbox items for after the restart.
+			return false, nil
 		}
-		return false, context.Canceled
+		return false, reason
 	}
 
 	jobID := d.idGen.Next()
@@ -270,14 +346,7 @@ func (d *Daemon) SubmitRemoteJob(originalName string, fetchAndArchiveRemote func
 	}
 
 	d.logger.Printf("claimed remote %s -> job %s", cleanName, jobID)
-	d.wg.Add(1)
-	go func(id, orig, arch string) {
-		defer d.wg.Done()
-		if d.sem != nil {
-			defer func() { <-d.sem }()
-		}
-		d.runner.ExecuteClaimedFile(jobsCtx, id, orig, arch)
-	}(jobID, cleanName, archivedPath)
+	d.startJob(jobsCtx, jobID, cleanName, archivedPath)
 
 	return true, nil
 }
@@ -312,8 +381,8 @@ func (d *Daemon) scanInbox(pollCtx context.Context) {
 	stopInfo, stopErr := os.Stat(filepath.Join(d.cfg.MessagingDir, "STOP"))
 	d.updateEmergencyStop("local", stopErr == nil && stopInfo.IsDir())
 
-	jobsCtx, ok, _ := d.currentJobsCtx()
-	if !ok {
+	jobsCtx, reason := d.currentJobsCtx()
+	if reason != nil {
 		return
 	}
 
@@ -382,14 +451,7 @@ func (d *Daemon) scanInbox(pollCtx context.Context) {
 
 		d.forgetSeen(name)
 		d.logger.Printf("claimed %s -> job %s", originalName, jobID)
-		d.wg.Add(1)
-		go func(id, orig, arch string) {
-			defer d.wg.Done()
-			if d.sem != nil {
-				defer func() { <-d.sem }()
-			}
-			d.runner.ExecuteClaimedFile(jobsCtx, id, orig, arch)
-		}(jobID, originalName, archivedPath)
+		d.startJob(jobsCtx, jobID, originalName, archivedPath)
 	}
 }
 
