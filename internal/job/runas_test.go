@@ -186,3 +186,107 @@ func TestRunnerRunAsCurrentUser(t *testing.T) {
 		}
 	}
 }
+
+func TestRunnerForceRunAsUser(t *testing.T) {
+	scriptType := "sh"
+	cmdBody := "echo ok\n"
+	if runtime.GOOS == "windows" {
+		scriptType = "ps1"
+		cmdBody = "Write-Output 'ok'\n"
+	}
+
+	// Privileged target accounts must be rejected when ForceRunAsUser=true.
+	for _, privUser := range []string{"SYSTEM", "root", `NT AUTHORITY\SYSTEM`} {
+		cfg := newTestConfig(t, scriptType)
+		cfg.ForceRunAsUser = true
+		idGen := NewIDGenerator(cfg.ProcessingDir, cfg.CompletedDir, cfg.ArchiveDir)
+		runner := NewRunner(cfg, idGen, discardLogger())
+
+		jobID := idGen.Next()
+		origName := "blocked_priv.yaml"
+		archivedPath := filepath.Join(cfg.ArchiveDir, jobID+"_"+origName)
+		yamlBody, _ := yaml.Marshal(InputYAML{
+			Command:   cmdBody,
+			RunAsUser: privUser,
+		})
+		if err := os.WriteFile(archivedPath, yamlBody, 0o600); err != nil {
+			t.Fatalf("write archived input: %v", err)
+		}
+
+		runner.ExecuteClaimedFile(context.Background(), jobID, origName, archivedPath)
+
+		rawMeta, err := os.ReadFile(filepath.Join(cfg.CompletedDir, jobID+"_input.yaml"))
+		if err != nil {
+			t.Fatalf("read completed yaml: %v", err)
+		}
+		var meta ProcessingYAML
+		if err := yaml.Unmarshal(rawMeta, &meta); err != nil {
+			t.Fatalf("unmarshal completed yaml: %v", err)
+		}
+		if meta.Status != "failed" || !strings.Contains(meta.Error, "FORCE_RUN_AS_USER=true forbids") {
+			t.Fatalf("privUser=%q meta = %+v, want failed with FORCE_RUN_AS_USER forbids", privUser, meta)
+		}
+	}
+
+	// Privileged DefaultRunAsUser must be rejected when ForceRunAsUser=true and run_as_user is omitted.
+	{
+		cfg := newTestConfig(t, scriptType)
+		cfg.ForceRunAsUser = true
+		cfg.DefaultRunAsUser = "root"
+		idGen := NewIDGenerator(cfg.ProcessingDir, cfg.CompletedDir, cfg.ArchiveDir)
+		runner := NewRunner(cfg, idGen, discardLogger())
+
+		jobID := idGen.Next()
+		origName := "blocked_default_priv.yaml"
+		archivedPath := filepath.Join(cfg.ArchiveDir, jobID+"_"+origName)
+		yamlBody, _ := yaml.Marshal(InputYAML{Command: cmdBody})
+		if err := os.WriteFile(archivedPath, yamlBody, 0o600); err != nil {
+			t.Fatalf("write archived input: %v", err)
+		}
+
+		runner.ExecuteClaimedFile(context.Background(), jobID, origName, archivedPath)
+
+		rawMeta, err := os.ReadFile(filepath.Join(cfg.CompletedDir, jobID+"_input.yaml"))
+		if err != nil {
+			t.Fatalf("read completed yaml: %v", err)
+		}
+		var meta ProcessingYAML
+		if err := yaml.Unmarshal(rawMeta, &meta); err != nil {
+			t.Fatalf("unmarshal completed yaml: %v", err)
+		}
+		if meta.Status != "failed" || !strings.Contains(meta.Error, "FORCE_RUN_AS_USER=true forbids") {
+			t.Fatalf("default root meta = %+v, want failed with FORCE_RUN_AS_USER forbids", meta)
+		}
+	}
+
+	// When ForceRunAsUser=true and run_as_user is omitted, run under non-system user automatically.
+	cur, err := user.Current()
+	if err == nil && !isSystemUser(cur) {
+		cfg := newTestConfig(t, scriptType)
+		cfg.ForceRunAsUser = true
+		idGen := NewIDGenerator(cfg.ProcessingDir, cfg.CompletedDir, cfg.ArchiveDir)
+		runner := NewRunner(cfg, idGen, discardLogger())
+
+		jobID := idGen.Next()
+		origName := "forced_auto.yaml"
+		archivedPath := filepath.Join(cfg.ArchiveDir, jobID+"_"+origName)
+		yamlBody, _ := yaml.Marshal(InputYAML{Command: cmdBody})
+		if err := os.WriteFile(archivedPath, yamlBody, 0o600); err != nil {
+			t.Fatalf("write archived input: %v", err)
+		}
+
+		runner.ExecuteClaimedFile(context.Background(), jobID, origName, archivedPath)
+
+		rawMeta, err := os.ReadFile(filepath.Join(cfg.CompletedDir, jobID+"_input.yaml"))
+		if err != nil {
+			t.Fatalf("read completed yaml: %v", err)
+		}
+		var meta ProcessingYAML
+		if err := yaml.Unmarshal(rawMeta, &meta); err != nil {
+			t.Fatalf("unmarshal completed yaml: %v", err)
+		}
+		if meta.Status != "succeeded" || meta.RunAsMode != "current" || !normalizeUserMatch(cur.Username, meta.RunAsUser) {
+			t.Fatalf("expected forced run_as_user to succeed as %q, got %+v", cur.Username, meta)
+		}
+	}
+}

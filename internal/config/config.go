@@ -27,6 +27,8 @@ type Config struct {
 	ScriptType            string
 	ShellPath             string
 	DefaultRunAsUser      string
+	ForceRunAsUser        bool
+	ServiceUser           string
 	DefaultPersona        string
 	PollInterval          time.Duration
 	LogRotationInterval   time.Duration
@@ -85,8 +87,16 @@ func Load(envPath string) (*Config, error) {
 		ScriptType:       strings.ToLower(get("SCRIPT_TYPE", "auto")),
 		ShellPath:        get("SHELL_PATH", ""),
 		DefaultRunAsUser: get("DEFAULT_RUN_AS_USER", ""),
+		ServiceUser:      get("SERVICE_USER", ""),
 		DefaultPersona:   strings.ToLower(get("DEFAULT_PERSONA", "auto")),
 	}
+
+	forceRunAsStr := get("FORCE_RUN_AS_USER", "false")
+	forceRunAs, err := strconv.ParseBool(forceRunAsStr)
+	if err != nil {
+		return nil, fmt.Errorf("invalid FORCE_RUN_AS_USER %q: must be true or false", forceRunAsStr)
+	}
+	cfg.ForceRunAsUser = forceRunAs
 
 	switch cfg.DefaultPersona {
 	case "auto", "tech-support", "coding-agent":

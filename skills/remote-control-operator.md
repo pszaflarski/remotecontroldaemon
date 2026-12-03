@@ -26,6 +26,7 @@ Always check Google Drive first rather than assuming host names, shells, or fold
    - `computer_name`, `os`, `arch`
    - `default_shell` and `supported_shells`
    - `default_persona` (`auto`, `tech-support`, or `coding-agent`)
+   - `force_run_as_user` (optional boolean; `true` means all jobs on this host run under a regular user account and `SYSTEM`/`root` are blocked)
    - `poll_interval` and `log_rotation_interval`
    - `folders` (`host_id`, `inbox_id`, `processing_id`, `completed_id`, `archive_id`, `scratchpad_id`, `artifacts_id`)
 3. If the user asks which machines are available, list the discovered `computer_name`, `os`, `default_shell`, and `daemon_started_utc`. If multiple hosts exist and none is specified, ask the user which `computer_name` to use.

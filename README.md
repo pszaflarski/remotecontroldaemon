@@ -163,7 +163,7 @@ Set up the **base skill** first in the consumer Gemini app (`gemini.google.com`)
 
 Because `rcdaemon` executes commands from `inbox/` (as `LocalSystem` / `root` when installed as a service):
 1. **Restrict permissions** on your Google Drive folder, local `messaging/` directory (especially `inbox/`), `.env`, and OAuth credential/token files so only you can create or modify jobs.
-2. **Use least privilege when admin access isn't needed:** If your workflows don't require `LocalSystem` / `root`, run `rcdaemon` interactively (`rcdaemon run`) or as a user-level logon task / unprivileged `systemd --user` service under a standard account instead.
+2. **Use least privilege when admin access isn't needed:** Set `FORCE_RUN_AS_USER=true` (with `DEFAULT_RUN_AS_USER`) in `.env` so every job drops privileges to a regular user account (and blocks `SYSTEM`/`root`), set `SERVICE_USER=<user>` for an unprivileged Linux `systemd` service during `install`, or run `rcdaemon` interactively (`rcdaemon run`) / as a user-level logon task.
 3. **Write atomically** when dropping local jobs into `inbox/`: write to `job.yaml.tmp` first, then rename to `job.yaml` so the daemon never reads a partial file.
 4. **Audit `completed/` and `archive/`**: every job preserves the original YAML in `archive/`, plus the generated script, metadata YAML, and full stdout/stderr log ending with `{script} ended successfully` or `{script} failed` in `completed/`.
 5. **Emergency `STOP` folder (kill switch)**: create a folder named `STOP` inside the computer's root folder (next to `host_info.yaml` on Google Drive/remote, or inside `MESSAGING_DIR` locally). As soon as `rcdaemon` detects `STOP`, it immediately kills all running job process trees and refuses to claim any new jobs until **you** delete the `STOP` folder. Gemini skills also treat `STOP` as a hard halt and will never delete it.
@@ -250,6 +250,8 @@ Copy `.env.example` to `.env` (or pass `--env /path/to/.env`). Relative paths su
 | `SCRIPT_TYPE` | `auto` | `auto` (`ps1` on Windows, `sh` on Linux/macOS), `ps1`, `bat`, or `sh` |
 | `SHELL_PATH` | *(empty)* | Optional explicit shell executable (`pwsh`, `powershell.exe`, `cmd.exe`, `/bin/bash`, `/bin/sh`) |
 | `DEFAULT_RUN_AS_USER` | *(empty)* | Default user account for `run_as_user: auto` when headless (`DOMAIN\username` on Windows, `username` on Linux) |
+| `FORCE_RUN_AS_USER` | `false` | When `true`, runs all jobs as `DEFAULT_RUN_AS_USER` (or `auto`) instead of `LocalSystem`/`root` and blocks privileged accounts |
+| `SERVICE_USER` | *(empty)* | Optional OS user account configured during `rcdaemon install` (recommended for unprivileged Linux `systemd` services) |
 | `DEFAULT_PERSONA` | `auto` | Default Gemini persona overlay published to `host_info.yaml`: `auto` (context-based), `tech-support`, or `coding-agent` |
 | `POLL_INTERVAL` | `1s` | How frequently `inbox/` is scanned |
 | `LOG_ROTATION_INTERVAL` | `60s` | Time slice per `{UTC}_output_part{n}.log` file |

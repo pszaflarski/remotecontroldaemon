@@ -83,6 +83,25 @@ func (r *Runner) ExecuteClaimedFile(ctx context.Context, jobID, originalFileName
 		return
 	}
 
+	runAsTarget := strings.TrimSpace(input.RunAsUser)
+	if r.cfg.ForceRunAsUser {
+		if runAsTarget == "" {
+			if defUser := strings.TrimSpace(r.cfg.DefaultRunAsUser); defUser != "" {
+				runAsTarget = defUser
+			} else {
+				runAsTarget = "auto"
+			}
+		}
+		if isSystemAccount(runAsTarget) {
+			r.recordPreExecFailure(jobID, originalFileName, archivedName, started, scriptType, fmt.Errorf("FORCE_RUN_AS_USER=true forbids running jobs as privileged account %q", runAsTarget))
+			return
+		}
+		if strings.EqualFold(runAsTarget, "auto") && isSystemAccount(r.cfg.DefaultRunAsUser) {
+			r.recordPreExecFailure(jobID, originalFileName, archivedName, started, scriptType, fmt.Errorf("FORCE_RUN_AS_USER=true forbids DEFAULT_RUN_AS_USER=%q (privileged account)", r.cfg.DefaultRunAsUser))
+			return
+		}
+	}
+
 	scriptName := fmt.Sprintf("%s_input.%s", jobID, scriptType)
 	scriptPath := filepath.Join(r.cfg.ProcessingDir, scriptName)
 	procYAMLName := fmt.Sprintf("%s_input.yaml", jobID)
@@ -145,7 +164,7 @@ func (r *Runner) ExecuteClaimedFile(ctx context.Context, jobID, originalFileName
 	}
 	defer jobCancel()
 
-	if runAsTarget := strings.TrimSpace(input.RunAsUser); runAsTarget != "" {
+	if runAsTarget != "" {
 		res := safeExecuteRunAsUser(jobCtx, runAsOptions{
 			JobID:       jobID,
 			TargetUser:  runAsTarget,

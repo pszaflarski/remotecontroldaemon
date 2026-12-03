@@ -234,9 +234,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 	d.shuttingDown = false
 	d.jobsMu.Unlock()
 
-	d.logger.Printf("daemon started (inbox=%s, script_type=%s, poll=%s, settle=%s, rot=%s, flush=%s, max_concurrent=%d, gdrive=%v)",
+	d.logger.Printf("daemon started (inbox=%s, script_type=%s, poll=%s, settle=%s, rot=%s, flush=%s, max_concurrent=%d, gdrive=%v, force_run_as_user=%v)",
 		d.cfg.InboxDir, d.cfg.ScriptType, d.cfg.PollInterval, d.cfg.InboxSettleDelay,
-		d.cfg.LogRotationInterval, d.cfg.LogFlushInterval, d.cfg.MaxConcurrentJobs, d.cfg.GDriveEnabled)
+		d.cfg.LogRotationInterval, d.cfg.LogFlushInterval, d.cfg.MaxConcurrentJobs, d.cfg.GDriveEnabled, d.cfg.ForceRunAsUser)
 
 	pollCtx, pollCancel := context.WithCancel(ctx)
 	defer pollCancel()

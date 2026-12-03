@@ -185,6 +185,7 @@ func newTestGDriveConfig(t *testing.T) *config.Config {
 	return &config.Config{
 		ComputerName:       "win-workstation",
 		DefaultPersona:     "tech-support",
+		ForceRunAsUser:     true,
 		GDriveEnabled:      true,
 		GDriveFolderName:   "RemoteControlMessaging",
 		GDrivePollInterval: 50 * time.Millisecond,
@@ -251,6 +252,9 @@ func TestSyncerEnsureFoldersCreateAndReuse(t *testing.T) {
 	}
 	if info.DefaultPersona != "tech-support" {
 		t.Fatalf("DefaultPersona = %q, want tech-support", info.DefaultPersona)
+	}
+	if !info.ForceRunAsUser {
+		t.Fatal("expected ForceRunAsUser=true in host_info.yaml")
 	}
 }
 

@@ -188,6 +188,7 @@ func main() {
 		Name:        serviceName,
 		DisplayName: serviceDisplayName,
 		Description: serviceDescription,
+		UserName:    cfg.ServiceUser,
 		Arguments:   svcArgs,
 		Option:      svcOpts,
 	}

@@ -73,6 +73,7 @@ type HostInfo struct {
 	DefaultShell        string         `yaml:"default_shell"`
 	SupportedShells     []string       `yaml:"supported_shells"`
 	DefaultPersona      string         `yaml:"default_persona,omitempty"`
+	ForceRunAsUser      bool           `yaml:"force_run_as_user,omitempty"`
 	PollInterval        string         `yaml:"poll_interval"`
 	LogRotationInterval string         `yaml:"log_rotation_interval"`
 	MaxConcurrentJobs   int            `yaml:"max_concurrent_jobs"`
@@ -273,6 +274,7 @@ func (s *Syncer) PublishHostInfo(ctx context.Context) error {
 		DefaultShell:        defaultShell,
 		SupportedShells:     supportedShells,
 		DefaultPersona:      s.cfg.DefaultPersona,
+		ForceRunAsUser:      s.cfg.ForceRunAsUser,
 		PollInterval:        s.cfg.GDrivePollInterval.String(),
 		LogRotationInterval: s.cfg.LogRotationInterval.String(),
 		MaxConcurrentJobs:   s.cfg.MaxConcurrentJobs,

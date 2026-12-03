@@ -324,3 +324,44 @@ func TestLoadDefaultPersona(t *testing.T) {
 		t.Fatal("expected error for invalid DEFAULT_PERSONA")
 	}
 }
+
+func TestLoadForceRunAsUserAndServiceUser(t *testing.T) {
+	tmp := t.TempDir()
+	envDefault := filepath.Join(tmp, "default.env")
+	if err := os.WriteFile(envDefault, []byte("COMPUTER_NAME=pc1\n"), 0o600); err != nil {
+		t.Fatalf("write env: %v", err)
+	}
+	cfgDefault, err := Load(envDefault)
+	if err != nil {
+		t.Fatalf("Load default: %v", err)
+	}
+	if cfgDefault.ForceRunAsUser {
+		t.Fatal("expected ForceRunAsUser=false by default")
+	}
+	if cfgDefault.ServiceUser != "" {
+		t.Fatalf("ServiceUser = %q, want empty", cfgDefault.ServiceUser)
+	}
+
+	envEnabled := filepath.Join(tmp, "enabled.env")
+	if err := os.WriteFile(envEnabled, []byte("FORCE_RUN_AS_USER=true\nSERVICE_USER=peter\n"), 0o600); err != nil {
+		t.Fatalf("write env: %v", err)
+	}
+	cfgEnabled, err := Load(envEnabled)
+	if err != nil {
+		t.Fatalf("Load enabled: %v", err)
+	}
+	if !cfgEnabled.ForceRunAsUser {
+		t.Fatal("expected ForceRunAsUser=true")
+	}
+	if cfgEnabled.ServiceUser != "peter" {
+		t.Fatalf("ServiceUser = %q, want peter", cfgEnabled.ServiceUser)
+	}
+
+	envInvalid := filepath.Join(tmp, "invalid.env")
+	if err := os.WriteFile(envInvalid, []byte("FORCE_RUN_AS_USER=maybe\n"), 0o600); err != nil {
+		t.Fatalf("write env: %v", err)
+	}
+	if _, err := Load(envInvalid); err == nil {
+		t.Fatal("expected error for invalid FORCE_RUN_AS_USER")
+	}
+}
