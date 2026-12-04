@@ -1,6 +1,6 @@
 # RemoteControlDaemon (`rcdaemon`)
 
-Let AI assistants (like the consumer Gemini app) or remote workflows run commands on your Windows or Linux computer via Google Drive—no open firewall ports, port forwarding, or inbound SSH required.
+Let AI assistants (like the consumer Gemini app, Claude etc.) or remote workflows run commands on your Windows or Linux computer via Google Drive—no open firewall ports, port forwarding, or inbound SSH required.
 
 `rcdaemon` watches a Google Drive (or local synced) `inbox/` folder for YAML job files, runs them using your machine's native shell (`ps1`, `bat`, or `sh`), streams live logs to `processing/`, saves finished outputs to `completed/`, and uploads supplementary deliverables (diffs, reports, screenshots) to `artifacts/`.
 
