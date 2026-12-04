@@ -29,5 +29,16 @@ func ensureServiceRecovery(name string) error {
 		{Type: mgr.ServiceRestart, Delay: 5 * time.Second},
 		{Type: mgr.ServiceRestart, Delay: 30 * time.Second},
 	}
-	return s.SetRecoveryActions(actions, 60)
+	if err := s.SetRecoveryActions(actions, 60); err != nil {
+		return err
+	}
+
+	cfg, err := s.Config()
+	if err == nil && cfg.StartType == mgr.StartAutomatic && !cfg.DelayedAutoStart {
+		cfg.DelayedAutoStart = true
+		if uErr := s.UpdateConfig(cfg); uErr != nil {
+			return uErr
+		}
+	}
+	return nil
 }

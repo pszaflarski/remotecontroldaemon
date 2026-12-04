@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync"
+	"time"
 
 	"github.com/kardianos/service"
 
@@ -19,15 +20,23 @@ import (
 	"remote-control-daemon/internal/config"
 	"remote-control-daemon/internal/daemon"
 	"remote-control-daemon/internal/gdrive"
+	"remote-control-daemon/internal/job"
 	"remote-control-daemon/internal/rclone"
 	"remote-control-daemon/internal/selfupdate"
 )
 
 const (
-	serviceName        = "RemoteControlDaemon"
-	serviceDisplayName = "Remote Control Daemon"
-	serviceDescription = "Privileged cross-platform YAML command inbox daemon"
+	serviceName              = "RemoteControlDaemon"
+	serviceDisplayName       = "Remote Control Daemon"
+	serviceDescription       = "Privileged cross-platform YAML command inbox daemon"
+	remoteInitInitialBackoff = 2 * time.Second
+	remoteInitMaxBackoff     = 30 * time.Second
 )
+
+type remoteBackend interface {
+	job.RemoteSync
+	daemon.RemotePoller
+}
 
 type program struct {
 	cfg    *config.Config
@@ -53,23 +62,6 @@ func (p *program) Start(s service.Service) error {
 		d.SetUpdateCheck(func() bool { return selfupdate.Pending(exe) })
 	}
 	p.logger.Printf("rcdaemon version %s", buildinfo.String())
-	if p.cfg.RcloneEnabled {
-		syncer, err := rclone.NewSyncer(ctx, p.cfg, p.logger)
-		if err != nil {
-			cancel()
-			return fmt.Errorf("initialize rclone sync: %w", err)
-		}
-		d.SetRemoteSync(syncer)
-		d.SetRemotePoller(syncer)
-	} else if p.cfg.GDriveEnabled {
-		syncer, err := gdrive.NewSyncer(ctx, p.cfg, p.logger)
-		if err != nil {
-			cancel()
-			return fmt.Errorf("initialize Google Drive sync: %w", err)
-		}
-		d.SetRemoteSync(syncer)
-		d.SetRemotePoller(syncer)
-	}
 
 	p.mu.Lock()
 	p.cancel = cancel
@@ -78,6 +70,33 @@ func (p *program) Start(s service.Service) error {
 
 	go func() {
 		defer close(doneCh)
+
+		if p.cfg.RcloneEnabled {
+			syncer, err := initRemoteWithRetry(ctx, "rclone", p.logger, remoteInitInitialBackoff, remoteInitMaxBackoff, func(ctx context.Context) (remoteBackend, error) {
+				return rclone.NewSyncer(ctx, p.cfg, p.logger)
+			})
+			if err != nil {
+				if ctx.Err() == nil {
+					p.logger.Printf("initialize rclone sync stopped: %v", err)
+				}
+				return
+			}
+			d.SetRemoteSync(syncer)
+			d.SetRemotePoller(syncer)
+		} else if p.cfg.GDriveEnabled {
+			syncer, err := initRemoteWithRetry(ctx, "Google Drive", p.logger, remoteInitInitialBackoff, remoteInitMaxBackoff, func(ctx context.Context) (remoteBackend, error) {
+				return gdrive.NewSyncer(ctx, p.cfg, p.logger)
+			})
+			if err != nil {
+				if ctx.Err() == nil {
+					p.logger.Printf("initialize Google Drive sync stopped: %v", err)
+				}
+				return
+			}
+			d.SetRemoteSync(syncer)
+			d.SetRemotePoller(syncer)
+		}
+
 		err := d.Run(ctx)
 		if errors.Is(err, daemon.ErrRestartRequested) {
 			p.applyUpdateAndRestart()
@@ -88,6 +107,54 @@ func (p *program) Start(s service.Service) error {
 		}
 	}()
 	return nil
+}
+
+// initRemoteWithRetry retries remote backend initialization with exponential backoff
+// until it succeeds or ctx is canceled, preventing early-boot network/DNS races from
+// failing service startup.
+func initRemoteWithRetry(
+	ctx context.Context,
+	label string,
+	logger *log.Logger,
+	initialBackoff, maxBackoff time.Duration,
+	initFn func(context.Context) (remoteBackend, error),
+) (remoteBackend, error) {
+	if initialBackoff <= 0 {
+		initialBackoff = time.Second
+	}
+	if maxBackoff < initialBackoff {
+		maxBackoff = initialBackoff
+	}
+
+	backoff := initialBackoff
+	for attempt := 1; ; attempt++ {
+		backend, err := initFn(ctx)
+		if err == nil {
+			if attempt > 1 && logger != nil {
+				logger.Printf("initialized %s sync after %d attempts", label, attempt)
+			}
+			return backend, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if logger != nil {
+			logger.Printf("initialize %s sync (attempt %d) failed: %v; retrying in %s", label, attempt, err, backoff)
+		}
+
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+
+		backoff *= 2
+		if backoff > maxBackoff {
+			backoff = maxBackoff
+		}
+	}
 }
 
 // applyUpdateAndRestart swaps in the staged binary and restarts the process.
